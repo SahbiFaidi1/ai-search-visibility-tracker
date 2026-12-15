@@ -1,0 +1,42 @@
+# Run the dashboard (and trigger runs from it) in Docker.
+#
+#   1. aivis init (or copy config.example.yaml to config.yaml) and edit it
+#   2. put each key you use in its own file under ./secrets/, named after the variable in lower case:
+#        mkdir -p secrets data && chmod 700 secrets
+#        openssl rand -hex 24 > secrets/aivis_dashboard_token       # required: dashboard sign-in token
+#        printf %s "<your key>" > secrets/openrouter_api_key         # only the engines you use
+#        chmod 600 secrets/*
+#   3. export AIVIS_UID=$(id -u) AIVIS_GID=$(id -g)   # run as you, so the container can read
+#                                                     # secrets/ and write data/ (Linux needs this)
+#   4. docker compose up -d   ->  http://localhost:5050
+#   One-off run:  docker compose run --rm aivis run --summary
+#
+# Keys are read through the NAME_FILE convention from a read-only mount, so they never appear in
+# `docker inspect`, the image or this file. A missing file simply means that engine has no key.
+services:
+  aivis:
+    build: .
+    image: aivis:latest
+    user: "${AIVIS_UID:-1000}:${AIVIS_GID:-1000}"
+    command: ["dashboard", "--host", "0.0.0.0", "--port", "5050"]
+    ports:
+      - "127.0.0.1:5050:5050"   # local only; put a TLS reverse proxy in front to share it
+    volumes:
+      - ./config.yaml:/work/config.yaml:ro
+      - ./data:/work/data
+      - ./secrets:/run/aivis-secrets:ro
+    environment:
+      AIVIS_DASHBOARD_TOKEN_FILE: /run/aivis-secrets/aivis_dashboard_token
+      OPENROUTER_API_KEY_FILE: /run/aivis-secrets/openrouter_api_key
+      SERPAPI_API_KEY_FILE: /run/aivis-secrets/serpapi_api_key
+      DATAFORSEO_LOGIN_FILE: /run/aivis-secrets/dataforseo_login
+      DATAFORSEO_PASSWORD_FILE: /run/aivis-secrets/dataforseo_password
+      OPENAI_API_KEY_FILE: /run/aivis-secrets/openai_api_key
+      ANTHROPIC_API_KEY_FILE: /run/aivis-secrets/anthropic_api_key
+      GEMINI_API_KEY_FILE: /run/aivis-secrets/gemini_api_key
+      PERPLEXITY_API_KEY_FILE: /run/aivis-secrets/perplexity_api_key
+    read_only: true
+    tmpfs: [/tmp]
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: [ALL]
+    restart: unless-stopped

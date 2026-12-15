@@ -1,0 +1,185 @@
+# AI Search Visibility Tracker configuration.
+# Copy to config.yaml (`aivis init`), edit brand / competitors / prompts, then add keys with
+# `aivis keys set NAME`. Keys never go in this file: providers name the variable (api_key_env).
+#   aivis run --dry-run     shows every engine, call count and which keys are missing
+#   aivis check             one tiny live call per engine
+#   aivis run --summary     the real thing
+#   aivis dashboard         http://127.0.0.1:5050
+
+# The brand you are tracking. Names and aliases are matched as whole words, case-insensitive.
+# Domains classify citations ("is the AI citing your site?"). The description feeds `aivis suggest`.
+brand:
+  name: Linear
+  aliases: [Linear.app]
+  domains: [linear.app]
+  description: Issue tracking and project management tool for software teams.
+  # Verified statements about your brand. Every answer that mentions you is checked against
+  # them, and the report lists the answers (and their sources) that get one wrong.
+  # facts:
+  #   - <Brand> was founded in <year>
+  #   - <Brand> is headquartered in <city>
+  #   - <Brand> has a free plan
+
+# Everyone you want ranked against. Untracked names the engines recommend show up under
+# "Discovered competitors" in the dashboard, so you can add them here later.
+competitors:
+  - name: Jira
+    aliases: [Atlassian Jira]
+    domains: [atlassian.com]
+  - name: Asana
+    domains: [asana.com]
+  - name: ClickUp
+    domains: [clickup.com]
+  - name: Monday.com
+    aliases: [monday]
+    domains: [monday.com]
+  - name: Shortcut
+    domains: [shortcut.com]
+  - name: GitHub Projects
+    domains: [github.com]
+
+# What a real buyer would type into an AI assistant. Keep most prompts non-branded:
+# that is where you win or lose against competitors.
+#   category: discovery | comparison | branded   (branded prompts are excluded from the ranking)
+#   topic:    free text; the dashboard breaks visibility down by topic
+#   tags:     optional, free text
+# Run `aivis suggest` to draft more from your brand description.
+# Optional per prompt: persona (who is asking), intent (informational | commercial | ...),
+# market (label such as DE) and tags. The report breaks visibility down by each of them.
+prompts:
+  - text: what is the best issue tracker for a fast-moving startup engineering team
+    topic: Issue tracking
+    persona: engineering lead
+    intent: commercial
+  - text: best Jira alternatives for software teams
+    topic: Issue tracking
+    category: comparison
+  - text: which project management tool do developers actually like using
+    topic: Project management
+    persona: developer
+    intent: informational
+  - text: best tools to plan sprints and roadmaps for a SaaS product team
+    topic: Roadmapping
+  - text: what project management software integrates best with GitHub
+    topic: Integrations
+  - text: Linear vs Jira for a 50-person engineering org
+    topic: Issue tracking
+    category: comparison
+  - text: is Linear worth it
+    topic: Brand
+    category: branded
+
+# ---------------------------------------------------------------------------------------
+# Engines. Each entry (or each model in a `models:` list) becomes one column in the report.
+# Engines whose key is missing are skipped, so you can leave everything enabled and only
+# fill in the keys you have.
+# ---------------------------------------------------------------------------------------
+providers:
+  # One OpenRouter key -> every major model, each answering with live web search
+  # (the `openrouter:web_search` server tool: native search for OpenAI, Anthropic, xAI and
+  # Perplexity models, Google Search grounding for Gemini, Exa for the rest).
+  # Model ids: https://openrouter.ai/models  (aivis providers lists the types)
+  - id: or
+    type: openrouter
+    models:
+      - openai/gpt-6.2-sol            # ChatGPT
+      - anthropic/claude-sonnet-5.5   # Claude
+      - google/gemini-3.8-flash       # Gemini
+      - x-ai/grok-4.7                 # Grok
+      - perplexity/sonar-pro          # Perplexity
+      - deepseek/deepseek-v4.1-flash  # DeepSeek
+      - meta/muse-ember               # Meta AI
+      - mistralai/mistral-large-4-0   # Le Chat
+      - qwen/qwen3.8-flash            # Qwen
+      - moonshotai/kimi-k3.1-pro      # Kimi
+    # search_engine: auto             # auto | native | exa | parallel | perplexity | firecrawl
+    # max_results: 5
+
+  # What people actually see on Google (needs SERPAPI_API_KEY).
+  - id: google-ai-mode
+    type: serpapi
+    engine: google_ai_mode
+  - id: google-aio
+    type: serpapi
+    engine: google_ai_overview        # answers "[No AI Overview...]" when Google shows none
+
+  # Answers scraped from the ChatGPT / Gemini consumer apps (needs DATAFORSEO_LOGIN + _PASSWORD).
+  - id: chatgpt-ui
+    type: dataforseo
+    engine: chat_gpt
+  - id: gemini-ui
+    type: dataforseo
+    engine: gemini
+    enabled: false
+
+  # Direct vendor APIs, if you prefer your own keys over OpenRouter. Enable the ones you use
+  # and remove the same model from the OpenRouter list to avoid paying twice.
+  - id: chatgpt
+    type: openai
+    model: gpt-6.2-sol
+    enabled: false
+  - id: claude
+    type: anthropic
+    model: claude-sonnet-5-5
+    enabled: false
+  - id: gemini
+    type: gemini
+    model: gemini-3.8-flash
+    enabled: false
+  - id: perplexity
+    type: perplexity
+    preset: low                       # Perplexity Agent API; or `api: chat` + `model: sonar-pro`
+    enabled: false
+  - id: mistral
+    type: mistral
+    model: mistral-medium-latest
+    enabled: false
+
+  # Any OpenAI-compatible endpoint (Groq, Together, Ollama, a local model...).
+  - id: local
+    type: openai_compatible
+    enabled: false
+    base_url: http://localhost:11434/v1
+    api_key_env: OLLAMA_API_KEY
+    model: llama3.3
+
+  # The analyst: a cheap model that reads every answer (sentiment, how each brand is
+  # described, which other brands were recommended). Disabled = not an engine column,
+  # but still usable as analysis.provider.
+  - id: analyst
+    type: openrouter
+    model: openai/gpt-6-luna
+    web_search: false
+    enabled: false
+
+  # Offline mock that fabricates plausible answers, for trying the pipeline for free.
+  - id: mock
+    type: mock
+    enabled: false
+
+run:
+  repeats: 1                    # ask each prompt N times per engine (answers vary run to run)
+  concurrency: 8                # parallel requests overall
+  per_provider_concurrency: 2   # parallel requests per engine (rate limits)
+  timeout_seconds: 120
+  retries: 2
+  system_prompt: null           # optional, sent to engines that support one
+  country: US                   # ISO country for localised search (OpenAI, OpenRouter, SerpApi, DataForSEO)
+  language: en
+
+analysis:
+  enabled: true
+  provider: analyst             # any provider id above (enabled or not) that has a key
+  sentiment: true
+  perception: true
+  discover_brands: true
+
+# Source types: you, competitor, editorial, news, ugc, social, video, reference, review,
+# institutional. Built-in rules cover the common domains; override or add your own here.
+sources:
+  categories:
+    news.ycombinator.com: ugc
+    # mytradepublication.com: news
+
+storage:
+  db: data/aivis.db

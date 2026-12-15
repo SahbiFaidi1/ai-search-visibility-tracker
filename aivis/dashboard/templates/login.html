@@ -1,0 +1,19 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>AI Search Visibility Tracker · sign in</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css', v=asset_v) }}">
+</head>
+<body class="login-body">
+  <form class="card login" method="post" action="/login" autocomplete="off">
+    <div class="brand-mark"><span class="logo">AI</span><div class="title">AI Search Visibility</div></div>
+    <p class="muted">This dashboard is protected. Enter the access token it was started with
+      (<code>AIVIS_DASHBOARD_TOKEN</code>).</p>
+    <input type="password" name="token" placeholder="Access token" autofocus required>
+    {% if error %}<p class="error">{{ error }}</p>{% endif %}
+    <button class="btn primary" type="submit">Sign in</button>
+  </form>
+</body>
+</html>

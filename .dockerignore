@@ -1,0 +1,16 @@
+.env
+.env.*
+!.env.example
+secrets/
+config.yaml
+data/
+exports/
+.git/
+.venv/
+venv/
+.claude/
+**/__pycache__/
+*.pyc
+*.egg-info/
+.pytest_cache/
+suggestions.yaml

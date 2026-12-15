@@ -1,0 +1,200 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>AI Search Visibility Tracker</title>
+  <meta name="csrf-token" content="{{ csrf }}">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css', v=asset_v) }}">
+  <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand-mark">
+      <span class="logo">AI</span>
+      <div>
+        <div class="title">AI Search Visibility</div>
+        <div class="subtitle" id="run-subtitle">Loading…</div>
+      </div>
+    </div>
+    <div class="controls">
+      <label>Run <select id="run-select"></select></label>
+      <label>Brand <select id="target-select"></select></label>
+      <label>Engine <select id="provider-select"><option value="">All engines</option></select></label>
+      <label>Topic <select id="topic-select"><option value="">All topics</option></select></label>
+      <button id="run-now-btn" class="btn primary" title="Run all prompts on all enabled engines">Run now</button>
+    </div>
+  </header>
+  <div id="job-bar" class="job hidden">
+    <div class="job-text" id="job-text"></div>
+    <div class="bar wide"><span id="job-progress" style="width:0%"></span></div>
+  </div>
+
+  <nav class="tabs" id="tabs">
+    <button data-tab="overview" class="active">Overview</button>
+    <button data-tab="competitors">Competitors</button>
+    <button data-tab="prompts">Prompts</button>
+    <button data-tab="sources">Sources</button>
+    <button data-tab="actions">Actions <span class="count" id="actions-count"></span></button>
+    <button data-tab="engines">Engines</button>
+    <button data-tab="keys">Keys <span class="count warn" id="keys-missing"></span></button>
+  </nav>
+
+  <main id="app">
+    <section id="empty-state" class="card hidden">
+      <h2>No runs yet</h2>
+      <p>Configure <code>config.yaml</code>, add keys to <code>.env</code>, then run:</p>
+      <pre>aivis run --dry-run
+aivis check
+aivis run --summary</pre>
+      <p>Or press <b>Run now</b> above. Enable the <code>mock</code> provider to try everything offline.</p>
+    </section>
+
+    <section id="content" class="hidden">
+      <!-- OVERVIEW -->
+      <div class="tab" data-tab="overview">
+        <div class="kpis" id="kpis"></div>
+        <div class="grid-2">
+          <div class="card">
+            <div class="card-head"><h2>Competitive ranking</h2><span class="muted" id="ranking-note">Visibility, % of answers</span></div>
+            <div class="chart-box"><canvas id="ranking-chart"></canvas></div>
+          </div>
+          <div class="card">
+            <div class="card-head"><h2>Visibility over time</h2><span class="muted">All stored runs, same filters</span></div>
+            <div class="chart-box"><canvas id="trend-chart"></canvas></div>
+          </div>
+        </div>
+        <div class="card">
+          <div class="card-head"><h2>Visibility by engine</h2><span class="muted">% of answers mentioning each brand</span></div>
+          <div class="table-wrap"><table id="engine-table" class="table"></table></div>
+        </div>
+        <div class="grid-2">
+          <div class="card">
+            <div class="card-head"><h2>By topic</h2><span class="muted">Your visibility vs the topic leader</span></div>
+            <div class="table-wrap"><table id="topic-table" class="table"></table></div>
+            <div id="segments"></div>
+          </div>
+          <div class="card">
+            <div class="card-head"><h2>Top actions</h2><a href="#" class="muted link" data-goto="actions">See all</a></div>
+            <div id="actions-preview"></div>
+          </div>
+        </div>
+      </div>
+
+      <!-- COMPETITORS -->
+      <div class="tab hidden" data-tab="competitors">
+        <div class="card">
+          <div class="card-head"><h2>All tracked brands</h2><span class="muted">Branded prompts excluded. Position 1 = mentioned first. Sentiment 0–100.</span></div>
+          <div class="table-wrap"><table id="brand-table" class="table"></table></div>
+        </div>
+        <div class="grid-2">
+          <div class="card">
+            <div class="card-head"><h2>How engines describe each brand</h2><span class="muted">Phrases extracted by the analyst</span></div>
+            <div id="perception"></div>
+          </div>
+          <div class="card">
+            <div class="card-head"><h2>Discovered competitors</h2><span class="muted">Named in answers but not tracked</span></div>
+            <div class="table-wrap"><table id="discovered-table" class="table"></table></div>
+          </div>
+        </div>
+        <div class="grid-2">
+          <div class="card">
+            <div class="card-head"><h2>Objections</h2><span class="muted">Arguments answers make against <span class="target-name"></span></span></div>
+            <div class="table-wrap"><table id="objection-table" class="table"></table></div>
+          </div>
+          <div class="card">
+            <div class="card-head"><h2>Fact check</h2><span class="muted">Answers measured against <code>brand.facts</code></span></div>
+            <div class="table-wrap"><table id="fact-table" class="table"></table></div>
+          </div>
+        </div>
+      </div>
+
+      <!-- PROMPTS -->
+      <div class="tab hidden" data-tab="prompts">
+        <div class="card">
+          <div class="card-head"><h2>Prompt gaps</h2><span class="muted">Competitors appear, you do not</span></div>
+          <div class="table-wrap"><table id="gap-table" class="table"></table></div>
+        </div>
+        <div class="card">
+          <div class="card-head"><h2>All prompts</h2><span class="muted">Does each engine mention <b class="target-name"></b>? Click a cell to read the answer.</span></div>
+          <div class="table-wrap"><table id="matrix-table" class="table matrix"></table></div>
+        </div>
+      </div>
+
+      <!-- SOURCES -->
+      <div class="tab hidden" data-tab="sources">
+        <div class="grid-2">
+          <div class="card">
+            <div class="card-head"><h2>Source types</h2><span class="muted">Share of all citations</span></div>
+            <div class="chart-box short"><canvas id="category-chart"></canvas></div>
+          </div>
+          <div class="card">
+            <div class="card-head"><h2>Source gaps</h2><span class="muted">Cited when competitors are recommended and you are not</span></div>
+            <div class="table-wrap"><table id="source-gap-table" class="table"></table></div>
+          </div>
+        </div>
+        <div class="card">
+          <div class="card-head"><h2>Domains</h2><span class="muted">Everything the engines cited or retrieved</span></div>
+          <div class="table-wrap"><table id="sources-table" class="table"></table></div>
+        </div>
+        <div class="grid-2">
+          <div class="card">
+            <div class="card-head"><h2>Searches the engines ran</h2><span class="muted" id="fanout-note"></span></div>
+            <div class="table-wrap"><table id="fanout-table" class="table"></table></div>
+          </div>
+          <div class="card">
+            <div class="card-head"><h2>Social channels</h2><span class="muted">Communities behind the cited links</span></div>
+            <div class="table-wrap"><table id="social-table" class="table"></table></div>
+          </div>
+        </div>
+        <div class="card hidden" id="shopping-card">
+          <div class="card-head"><h2>Product cards and ads</h2><span class="muted" id="shopping-note"></span></div>
+          <div class="table-wrap"><table id="shopping-table" class="table"></table></div>
+        </div>
+        <div class="card">
+          <div class="card-head"><h2>Gap URLs</h2><span class="muted">Specific pages to get onto</span></div>
+          <div class="table-wrap"><table id="url-gap-table" class="table"></table></div>
+        </div>
+      </div>
+
+      <!-- ACTIONS -->
+      <div class="tab hidden" data-tab="actions">
+        <div class="card">
+          <div class="card-head"><h2>Recommended actions</h2><span class="muted"><span class="tag owned">owned</span> your site and content · <span class="tag earned">earned</span> third-party sources · <span class="tag tracking">tracking</span> what you monitor</span></div>
+          <div id="actions"></div>
+        </div>
+      </div>
+
+      <!-- KEYS -->
+      <div class="tab hidden" data-tab="keys">
+        <div class="card">
+          <div class="card-head"><h2>API keys</h2><span class="muted" id="keys-note"></span></div>
+          <p class="muted">Keys are write-only: this page shows whether a key is set and where it is stored, never its value.
+            They are kept in your OS keychain when available, otherwise in <code>.env</code> with owner-only permissions.
+            Environment variables and <code>*_FILE</code> secrets (Docker, Kubernetes, CI) always take precedence.</p>
+          <div class="table-wrap"><table id="keys-table" class="table"></table></div>
+        </div>
+      </div>
+
+      <!-- ENGINES -->
+      <div class="tab hidden" data-tab="engines">
+        <div class="card">
+          <div class="card-head"><h2>Engines in this run</h2><span class="muted">api = model API with web search · ui = captured from the consumer product</span></div>
+          <div class="table-wrap"><table id="provider-table" class="table"></table></div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <div id="modal" class="modal hidden" role="dialog" aria-modal="true">
+    <div class="modal-box">
+      <button class="modal-close" id="modal-close" aria-label="Close">×</button>
+      <div id="modal-body"></div>
+    </div>
+  </div>
+
+  <script src="{{ url_for('static', filename='app.js', v=asset_v) }}"></script>
+</body>
+</html>

@@ -1,0 +1,40 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "aivis"
+version = "3.4.0"
+description = "GEO tracker: how your brand ranks against competitors in ChatGPT, Claude, Gemini, Perplexity, Grok, Google AI Mode / AI Overviews and any model on OpenRouter."
+requires-python = ">=3.10"
+license = "MIT"
+readme = "README.md"
+keywords = ["geo", "generative engine optimization", "ai search", "llm", "brand monitoring", "seo"]
+dependencies = [
+  "flask>=3.1",
+  "pyyaml>=6.0",
+  "python-dotenv>=1.0",
+  "keyring>=25",
+]
+
+[project.optional-dependencies]
+openai = ["openai>=3.0"]
+openrouter = ["openai>=3.0"]
+anthropic = ["anthropic>=1.0"]
+gemini = ["google-genai>=2.0"]
+mistral = ["mistralai>=2.0"]
+perplexity = ["perplexityai>=0.40"]
+all = ["openai>=3.0", "anthropic>=1.0", "google-genai>=2.0", "mistralai>=2.0", "perplexityai>=0.40", "waitress>=3.0"]
+server = ["waitress>=3.0"]
+google = ["google-auth>=2.0", "requests>=2.31"]
+dev = ["pytest>=8", "openai>=3.0"]
+
+[project.scripts]
+aivis = "aivis.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["aivis*"]
+
+[tool.setuptools.package-data]
+"aivis" = ["examples/*"]
+"aivis.dashboard" = ["templates/*.html", "static/*"]

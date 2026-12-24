@@ -5,6 +5,7 @@
 secrets/
 *.tmp
 config.yaml
+config.yaml.bak
 
 # Data and exports
 data/

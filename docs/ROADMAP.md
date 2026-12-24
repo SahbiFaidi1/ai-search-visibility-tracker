@@ -2,7 +2,7 @@
 
 > **Since v4.0** the tracker is used through Claude (MCP) with a single OpenRouter key. The web dashboard,
 > HTML and email reports, Google AI Mode / AI Overviews (SerpApi), consumer-app capture (DataForSEO) and
-> the direct vendor APIs were removed; the tables below describe the earlier versions.
+> (until v4.1) the direct vendor APIs were removed; the tables below describe the earlier versions.
 
 Researched December 2026 from the public product pages and changelogs of Peec AI, Profound and Otterly.
 Vendor claims are theirs; "aivis" columns describe this repository.

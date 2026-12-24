@@ -718,11 +718,13 @@ def test_mcp_starts_without_config_and_sets_up_from_website(tmp_path, monkeypatc
     monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
     s = Server(config_path=tmp_path / "cfg" / "config.yaml")
     setup = json.loads(_call(s, "get_setup")[1])
-    assert setup["key_set"] is False and "aivis keys set OPENROUTER_API_KEY" in setup["how_to_set"]
-    assert "setup_from_website" in setup["next_step"]
+    assert setup["connected"] == [] and "aivis keys set OPENROUTER_API_KEY" in setup["not_connected"]["openrouter"]
+    assert "Nothing is connected" in setup["next_step"]
+    assert "Nothing is connected" in _call(s, "setup_from_website", {"domain": "acme.com", "max_cost": 1})[1]
+    monkeypatch.setenv("OPENROUTER_API_KEY", "k")
     err, text = _call(s, "get_overview")
     assert err and "setup_from_website" in text
-    assert _call(s, "setup_from_website", {"domain": "acme.com"})[1] == "Error: Missing argument(s): max_cost"
+    assert _call(s, "setup_from_website", {"domain": "acme.com"})[1].startswith("Error: max_cost")
     assert "up to about" in _call(s, "setup_from_website", {"domain": "acme.com", "max_cost": 0.05})[1]
 
     class LLM:
@@ -792,4 +794,4 @@ def test_mcp_never_returns_the_key(cfg, monkeypatch):
     s = Server(config_path=cfg.source_path)
     monkeypatch.setattr("urllib.request.urlopen", lambda *a, **k: (_ for _ in ()).throw(OSError("offline sk-or-v1-secretsecretsecret")))
     text = _call(s, "get_setup")[1]
-    assert "secretsecret" not in text and json.loads(text)["key_set"] is True
+    assert "secretsecret" not in text and json.loads(text)["openrouter"]["key_set"] is True

@@ -1,7 +1,7 @@
 # AI Search Visibility Tracker configuration.
 # Usually drafted for you: ask Claude to set up tracking for your website (the `setup_from_website`
-# tool), or run `aivis setup example.com`. The only key is OPENROUTER_API_KEY, stored with
-# `aivis keys set OPENROUTER_API_KEY`; keys never go in this file.
+# tool), or run `aivis setup example.com`. Keys, if you use any, are stored with
+# `aivis keys set NAME`; they never go in this file.
 
 # The brand you are tracking. Names and aliases are matched as whole words, case-insensitive.
 # Domains classify citations ("is the AI citing your site?"). The description feeds `aivis suggest`.
@@ -72,6 +72,8 @@ prompts:
 # native search for OpenAI, Anthropic, xAI and Perplexity models, Google Search grounding
 # for Gemini, Exa for the rest). Model ids: https://openrouter.ai/models
 # ---------------------------------------------------------------------------------------
+# Choose these with `aivis models` or in the chat. Types: claude_code and codex (your Claude or ChatGPT
+# subscription, no key), openrouter, openai, anthropic, gemini, perplexity, mistral (an API key).
 providers:
   - id: or
     type: openrouter

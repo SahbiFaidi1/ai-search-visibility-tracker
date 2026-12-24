@@ -127,8 +127,8 @@ def render_config(example: str, prof: dict[str, Any], prompts: list[dict[str, An
     return head + sep + block + nl + tail if sep else text
 
 
-def setup(domain: str, llm: Provider, example_path: Path, n_prompts: int = 60,
-          fetch: Optional[Callable] = None, log: Callable[[str], None] = print) -> tuple[str, dict[str, Any]]:
+def setup(domain: str, llm: Provider, example_path: Optional[Path] = None, n_prompts: int = 60,
+          fetch: Optional[Callable] = None, log: Callable[[str], None] = print, template: Optional[str] = None) -> tuple[str, dict[str, Any]]:
     """Profile the site, draft prompts, and return (config text, profile)."""
     from .config import AnalysisConfig, Config, RunConfig
     from .models import Brand
@@ -150,4 +150,4 @@ def setup(domain: str, llm: Provider, example_path: Path, n_prompts: int = 60,
     names = {c["name"].lower() for c in prof["competitors"]} | {prof["name"].lower()}
     prof["competitors"] += [c for c in drafted["competitors"] if c["name"].lower() not in names][:5]
     prompts = [{"id": f"p{i:03d}", **p} for i, p in enumerate(drafted["prompts"], start=1)]
-    return render_config(example_path.read_text(), prof, prompts), prof
+    return render_config(template or example_path.read_text(), prof, prompts), prof

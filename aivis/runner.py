@@ -112,12 +112,16 @@ def select_prompts(prompts: list[Prompt], limit: Optional[int]) -> list[Prompt]:
 
 
 def cost_estimate(store: Store, engines: list[Any], calls_per_engine: int, analyst_calls: int,
-                  analyst_model: Optional[str]) -> dict[str, Any]:
+                  analyst_model: Optional[str], analyst_type: str = "") -> dict[str, Any]:
     """Expected cost from what the same models cost per answer in earlier runs in this database.
     Engines with no history are listed as unknown rather than guessed."""
     hist = store.cost_history()
+    from .connections import is_plan
     rows, total, unknown = [], 0.0, []
     for e in engines:
+        if is_plan(e.get("type") or ""):
+            rows.append({"id": e["id"], "per_call": 0, "estimate": 0, "paid_by": "plan"})
+            continue
         h = hist["engines"].get(e["model"] or "")
         if h:
             est = h["avg"] * calls_per_engine
@@ -126,6 +130,8 @@ def cost_estimate(store: Store, engines: list[Any], calls_per_engine: int, analy
         else:
             unknown.append(e["id"])
     a = hist["analyst"].get(analyst_model or "") or hist["analyst"].get("*")
+    if is_plan(analyst_type):
+        a = None
     if analyst_calls and a:
         total += a["avg"] * analyst_calls
     return {"engines": rows, "unknown": unknown, "analyst_per_call": a["avg"] if a else None,
@@ -147,10 +153,15 @@ def plan(cfg: Config, *, providers: Optional[list[str]] = None, limit: Optional[
     analyst_calls = calls if cfg.analysis.enabled else 0
     apc = cfg.provider(cfg.analysis.provider) if cfg.analysis.provider else None
     try:
-        est = cost_estimate(Store(cfg.db_path), rows, len(prompts) * n_rep, analyst_calls, apc.model if apc else None)
+        est = cost_estimate(Store(cfg.db_path), rows, len(prompts) * n_rep, analyst_calls, apc.model if apc else None,
+                            apc.type if apc else "")
     except Exception:
         est = None
+    from .connections import is_plan
+    judge_type = apc.type if apc else (engines[0].type if engines else "")
+    plan_calls = sum(r["calls"] for r in rows if is_plan(r["type"])) + (analyst_calls if is_plan(judge_type) else 0)
     return {"prompts": len(prompts), "repeats": n_rep, "engines": rows, "calls": calls,
+            "plan_calls": plan_calls, "paid_calls": calls + analyst_calls - plan_calls,
             "analyst_calls": analyst_calls, "analyst": cfg.analysis.provider, "estimate": est}
 
 
@@ -171,6 +182,8 @@ def run_analysis(judge: Provider, sem: Any, cfg: Config, question: str, text: st
             return analysis
         except Exception as e:
             msg = f"{type(e).__name__} {e}".lower()
+            if isinstance(e, ProviderError):
+                raise
             transient = any(k in msg for k in ("429", "rate", "timeout", "timed out", "502", "503", "504", "overloaded", "connection"))
             if not transient or attempt == attempts:
                 raise
@@ -445,6 +458,8 @@ def reanalyse(cfg: Config, run_id: str, *, scope: str = "missing", max_cost: Opt
             analysis = run_analysis(judge, sem, cfg, a["prompt_text"], a["text"], names, tracked, log, label)
         except Exception as e:
             msg = redact(str(e), secrets)
+            if isinstance(e, ProviderError):      # signed out, or the plan's limit is reached: the next call fails too
+                msg = f"unauthorized or at a limit: {msg}"
             with lock:
                 state["failed"] += 1
                 fatal = any(x in msg.lower() for x in ("402", "more credits", "401", "invalid api key", "unauthorized"))

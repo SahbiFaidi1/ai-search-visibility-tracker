@@ -1,0 +1,73 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Choose your models</title>
+<style nonce="__NONCE__">
+:root{--bg:#f7f8fa;--card:#fff;--ink:#1a1f29;--mute:#5d6675;--line:#dde1e8;--acc:#1f5fbf;--ok:#1b7a48;--bad:#a5521a}
+@media (prefers-color-scheme:dark){:root{--bg:#12151b;--card:#1b2029;--ink:#e8ebf0;--mute:#9aa4b4;--line:#303846;--acc:#7fb0f5;--ok:#6cc997;--bad:#e2a06a}}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.5 system-ui,sans-serif}
+main{max-width:760px;margin:0 auto;padding:32px 20px 120px}h1{font-size:24px;margin:0 0 4px}p{margin:0 0 20px;color:var(--mute)}
+section{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:16px 18px;margin-bottom:12px}
+h2{font-size:16px;margin:0;display:flex;gap:10px;align-items:baseline;flex-wrap:wrap}h2 span{font-size:13px;font-weight:500}
+.ok{color:var(--ok)}.bad{color:var(--bad)}.sub{font-size:13px;color:var(--mute);margin:2px 0 0}
+code{font:13px ui-monospace,monospace;background:var(--bg);padding:2px 6px;border-radius:5px;overflow-wrap:anywhere}
+input[type=search],select{width:100%;padding:8px 10px;border:1px solid var(--line);border-radius:7px;background:var(--bg);color:var(--ink);font:inherit;margin-top:12px}
+ul{list-style:none;margin:8px 0 0;padding:0;max-height:260px;overflow:auto}
+label{display:flex;gap:10px;padding:6px 4px;align-items:baseline;cursor:pointer}label small{margin-left:auto;color:var(--mute);white-space:nowrap}
+label div{min-width:0;overflow-wrap:anywhere}label em{display:block;font-style:normal;font-size:12px;color:var(--mute)}
+footer{position:fixed;bottom:0;left:0;right:0;background:var(--card);border-top:1px solid var(--line);padding:12px 20px}
+footer div{max-width:720px;margin:0 auto;display:flex;gap:16px;align-items:center;justify-content:space-between}
+button{background:var(--acc);color:var(--card);border:0;border-radius:7px;padding:10px 18px;font:600 15px system-ui;cursor:pointer}button:disabled{opacity:.5}
+.test{margin:8px 0 0}.small{background:transparent;color:var(--acc);border:1px solid var(--line);padding:3px 12px;font-size:13px}
+:focus-visible{outline:2px solid var(--acc);outline-offset:2px}
+</style></head><body><main>
+<h1>Choose your models</h1><p id="intro">Loading your connections…</p><div id="list"></div>
+<section id="judge" hidden><h2>Who reads the answers</h2><p class="sub">One model reads every answer and notes who is recommended, the tone and what is missing.</p>
+<select id="analyst" aria-label="Model that reads the answers"></select></section></main>
+<footer><div><span id="msg" role="status"></span><button id="save" disabled>Save</button></div></footer>
+<script nonce="__NONCE__">
+const token=new URLSearchParams(location.search).get("t");
+const $=id=>document.getElementById(id);
+const el=(tag,props={},...kids)=>{const e=Object.assign(document.createElement(tag),props);e.append(...kids);return e};
+const api=async(path,opt={})=>{const r=await fetch(path,{...opt,headers:{"X-Token":token}});const d=await r.json();if(!r.ok)throw new Error(d.error||"Request failed");return d};
+let picked={},analyst=null;
+const count=()=>Object.values(picked).reduce((n,s)=>n+s.size,0);
+function summary(){const n=count();$("msg").textContent=n+(n===1?" model":" models")+" selected";$("save").disabled=!n}
+function row(c,m){const box=el("input",{type:"checkbox",checked:picked[c.id].has(m.id)});
+  box.onchange=()=>{box.checked?picked[c.id].add(m.id):picked[c.id].delete(m.id);summary()};
+  const name=el("div",{},m.name||m.id);if(m.name&&m.name!==m.id)name.append(el("em",{textContent:m.id}));
+  const l=el("label",{},box,name);if(m.input_per_m!=null)l.append(el("small",{textContent:"$"+m.input_per_m+" in / $"+m.output_per_m+" out per 1M"}));
+  return el("li",{},l)}
+function card(c){const badge=el("span",{className:c.ready?"ok":"bad",textContent:!c.ready?"Not connected":c.kind==="plan"?"Signed in":"Connected"}),s=el("section",{},el("h2",{},c.name,badge));
+  if(!c.ready){s.append(el("p",{className:"sub"},c.reason+" ",el("code",{textContent:(c.fix||"").replace("In a terminal: ","")})));
+    if(picked[c.id].size)s.append(el("p",{className:"sub test",textContent:"Selected earlier. These are skipped until this is connected:"}),el("ul",{},...[...picked[c.id]].map(id=>row(c,{id}))));
+    return s}
+  s.append(el("p",{className:"sub",textContent:c.kind==="plan"?"Uses your subscription: no extra cost, but it counts against your plan's limits.":"Billed to your API credit."}));
+  if(c.kind==="plan"){const out=el("span",{className:"sub"}),b=el("button",{className:"small",textContent:"Test"});out.setAttribute("role","status");
+    b.onclick=async()=>{b.disabled=true;out.className="sub";out.textContent=" Asking one tiny question…";
+      try{const r=await api("/api/test",{method:"POST",body:JSON.stringify({connection:c.id})});out.className=r.ok?"sub ok":"sub bad";out.textContent=r.ok?" It works.":" "+r.error;badge.className=r.ok?"ok":"bad";badge.textContent=r.ok?"Working":"Not working"}
+      catch(e){out.className="sub bad";out.textContent=" "+e.message}b.disabled=false};
+    s.append(el("p",{className:"test"},b,out))}
+  const ul=el("ul"),find=el("input",{type:"search",placeholder:"Search models"});find.setAttribute("aria-label","Search "+c.name+" models");
+  let seq=0,timer;
+  const load=async()=>{const n=++seq;try{const ms=await api("/api/models?connection="+c.id+"&q="+encodeURIComponent(find.value));if(n!==seq)return;
+      const have=new Set(ms.map(m=>m.id)),kept=find.value?[]:[...picked[c.id]].filter(id=>!have.has(id)).map(id=>({id}));
+      const all=[...kept,...ms].sort((a,b)=>picked[c.id].has(b.id)-picked[c.id].has(a.id));
+      ul.replaceChildren(...(all.length?all.map(m=>row(c,m)):[el("li",{className:"sub",textContent:"No model matches."})]))}
+    catch(e){if(n===seq)ul.replaceChildren(el("li",{className:"bad",textContent:e.message}))}};
+  find.oninput=()=>{clearTimeout(timer);timer=setTimeout(load,250)};
+  s.append(find,ul);load();return s}
+async function init(){const d=await api("/api/state");analyst=d.analyst;
+  for(const c of d.connections)picked[c.id]=new Set((d.engines||{})[c.id]||[]);
+  $("intro").textContent=(d.brand?"These models will be asked about "+d.brand+". ":"")+"Any one connection is enough. You can pick several models from the same one.";
+  $("list").replaceChildren(...[...d.connections].sort((a,b)=>b.ready-a.ready).map(card));
+  const opts=d.connections.filter(c=>c.ready&&c.analyst_default).map(c=>({connection:c.id,model:c.analyst_default,name:c.name}));
+  if(analyst&&!opts.some(o=>o.connection===analyst.connection&&o.model===analyst.model))opts.unshift({...analyst,name:"Current"});
+  if(!analyst&&opts.length)analyst={connection:opts[0].connection,model:opts[0].model};
+  $("analyst").replaceChildren(...opts.map((o,i)=>el("option",{value:i,textContent:o.name+": "+o.model,selected:!!analyst&&o.connection===analyst.connection&&o.model===analyst.model})));
+  $("analyst").onchange=e=>{const o=opts[e.target.value];analyst={connection:o.connection,model:o.model}};
+  $("judge").hidden=!opts.length;summary()}
+$("save").onclick=async()=>{$("save").disabled=true;try{const engines={};for(const[k,v]of Object.entries(picked))if(v.size)engines[k]=[...v];
+    await api("/api/save",{method:"POST",body:JSON.stringify({engines,analyst})});$("msg").textContent="Saved. You can go back to your chat."}
+  catch(e){$("msg").textContent=e.message}$("save").disabled=false};
+init().catch(e=>{$("intro").textContent=e.message});
+</script></body></html>

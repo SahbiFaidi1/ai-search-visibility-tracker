@@ -13,7 +13,7 @@ from __future__ import annotations
 
 from typing import Any, Optional
 
-__version__ = "4.0.0"
+__version__ = "4.1.0"
 
 __all__ = ["load_config", "config_from_dict", "run", "report", "__version__"]
 

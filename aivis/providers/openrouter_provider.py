@@ -94,6 +94,7 @@ def label_for_model(model: str) -> str:
 
 class OpenRouterProvider(Provider):
     label = "OpenRouter"
+    billing = "reported"
     supports_web_search = True
     default_model = "openai/gpt-6.2-sol"
     sdk_package = "openai"

@@ -2,7 +2,7 @@
 
 Ask Claude where your brand stands in AI search.
 
-This is an open-source [MCP](https://modelcontextprotocol.io) server. Add it to Claude, give it one [OpenRouter](https://openrouter.ai) key, and Claude can measure how often ChatGPT, Claude, Gemini, Perplexity, Grok and other assistants mention and recommend your brand against your competitors, the way [Peec AI](https://peec.ai) and [Profound](https://tryprofound.com) report it. It can then tell you what to do about it.
+This is an open-source [MCP](https://modelcontextprotocol.io) server. Add it to Claude, connect the AI account you already have (a Claude or ChatGPT subscription, or an API key), and Claude can measure how often ChatGPT, Claude, Gemini, Perplexity, Grok and other assistants mention and recommend your brand against your competitors, the way [Peec AI](https://peec.ai) and [Profound](https://tryprofound.com) report it. It can then tell you what to do about it.
 
 > "Set up tracking for example.com, show me what a standard run would cost, and run it with a $20 budget."
 >
@@ -11,7 +11,7 @@ This is an open-source [MCP](https://modelcontextprotocol.io) server. Add it to 
 > "Which competitors do the engines recommend that we don't track? Add them."
 
 ```
-Claude ──MCP──► aivis ──OpenRouter──► GPT, Claude, Gemini, Perplexity, Grok... (each with live web search)
+Claude ──MCP──► aivis ──your account──► GPT, Claude, Gemini, Perplexity, Grok... (each with live web search)
                   │                         │
                   │                         └─► answers + citations
                   │                                  │
@@ -19,7 +19,7 @@ Claude ──MCP──► aivis ──OpenRouter──► GPT, Claude, Gemini, P
                          (SQLite, on your machine)    sentiment, objections, missing information, competitors
 ```
 
-Everything stays on your machine: the config, the answers and the results are in local files. The key is stored in your OS keychain and never passes through the chat.
+Everything stays on your machine: the config, the answers and the results are in local files. Keys are stored in your OS keychain and never pass through the chat.
 
 ## Setup
 
@@ -31,11 +31,18 @@ pipx install git+https://github.com/SahbiFaidi1/ai-search-visibility-tracker
 
 `uv tool install git+https://github.com/SahbiFaidi1/ai-search-visibility-tracker` works too. Either one puts the `aivis` command on your PATH.
 
-**2. Store your OpenRouter key.** Create one at [openrouter.ai/settings/keys](https://openrouter.ai/settings/keys). A credit limit on the key is a good safety net. The input is hidden and the key goes to your OS keychain:
+**2. Connect what you already have.** Any one of these is enough, and you can combine them:
 
-```bash
-aivis keys set OPENROUTER_API_KEY
-```
+| Connection | How | What you can measure | Paid by |
+|---|---|---|---|
+| **Claude subscription** | install [Claude Code](https://claude.com/claude-code), then `claude auth login` | Claude models | your plan's limits |
+| **ChatGPT subscription** | install [Codex](https://developers.openai.com/codex), then `codex login` | GPT models | your plan's limits |
+| **OpenRouter key** | `aivis keys set OPENROUTER_API_KEY` | GPT, Claude, Gemini, Perplexity, Grok and more with one key | API credit |
+| **Direct API key** | `aivis keys set OPENAI_API_KEY`, or `ANTHROPIC_`, `GEMINI_`, `MISTRAL_`, `PERPLEXITY_API_KEY` | that provider's models | API credit |
+
+Keys are typed into a hidden prompt and go to your OS keychain. Set a credit limit on them as a safety net. The Anthropic, Gemini, Mistral and Perplexity keys need an extra package, e.g. `pip install "aivis[anthropic]"`. `aivis connections` shows what is connected.
+
+With one provider you see how *that* assistant talks about you. To compare assistants, connect a second one or use OpenRouter.
 
 **3. Add it to Claude.**
 
@@ -57,17 +64,20 @@ claude mcp add ai-visibility --scope user -- aivis mcp
 
 Restart Claude Desktop. Then ask: *"Set up AI visibility tracking for example.com."*
 
+**4. Choose your models.** Ask *"Which models can I use?"* and pick in the chat, or ask for the model page: a small page on your own computer where you tick the models you want. `aivis models` opens it from a terminal. You can pick several models from the same provider, for example Opus and Sonnet on your Claude plan.
+
 The configuration lives in `~/.aivis/config.yaml`, with results in `~/.aivis/data/aivis.db`. To keep one setup per brand or client, add `"-c", "/path/to/client-a.yaml"` before `"mcp"` (one server entry per client), or set `AIVIS_CONFIG`.
 
 ## What Claude can do
 
 | Tool | What it does | Cost |
 |---|---|---|
-| `get_setup` | Whether the key is set and how much credit it has left, plus the brand, engines, prompts and recent runs | free |
+| `list_connections`, `list_models` | What is connected, how to connect the rest, and the models each one offers | free |
+| `choose_models`, `open_model_page` | Save the models to ask and the one that reads the answers, in the chat or on a local page | free |
+| `get_setup` | What is connected, plus the brand, engines, prompts and recent runs | free |
 | `setup_from_website` | Reads your site and writes the whole config: brand, spellings, facts, markets, language, competitors, and 60 prompts from broad to specific | ~$0.10–0.30 |
 | `get_config` / `update_config` | Read or edit the config (competitors, prompts, engines, settings). The new version is checked first and the old one kept as a backup | free |
-| `find_models` | Searches OpenRouter's models to pick engines, with prices | free |
-| `check_engines` | One tiny call per engine, without web search | < $0.01 |
+| `check_engines` | One tiny call per engine, without web search | < $0.01, or one plan call each |
 | `audit_prompts` | Checks the prompt set for bias and gaps in coverage | free |
 | `audit_site` | Whether AI crawlers can reach, find and read your site | free |
 | `estimate_run` | Calls and expected cost of a run, from what the same models cost before | free |
@@ -80,7 +90,11 @@ The configuration lives in `~/.aivis/config.yaml`, with results in `~/.aivis/dat
 | `get_prompt_gaps`, `get_sources`, `get_perception`, `get_segments`, `get_search_queries` | Where competitors appear and you don't, which sources engines use, how you're described, results by topic, engine and market, and the searches the engines ran | free |
 | `search_answers`, `get_answer`, `list_runs`, `get_report` | Read stored answers, past runs and the full Markdown report | free |
 
-**Money safeguard.** `setup_from_website`, `start_run` and `reanalyse` require a `max_cost` in dollars. They refuse to start when the estimate is higher, and stop sending requests once the budget is spent. Claude has to agree a budget with you first.
+**Money safeguard.** `setup_from_website`, `start_run` and `reanalyse` require a `max_cost` in dollars. They refuse to start when the estimate is higher, and stop sending requests once the budget is spent. Claude has to agree a budget with you first. On a subscription there is no dollar cost, so the limit is a number of calls (`max_plan_calls`) you agree to instead.
+
+**Subscriptions.** Each question starts Claude Code or Codex once, in an empty folder, with your settings, memory, skills, connectors and file access switched off, so the answer doesn't depend on who is asking. It takes about 30 seconds per question and counts against your plan's usage limits: start with `quick`. These apps answer much like Claude and ChatGPT do, but they are not the same product, so compare runs made through the same connection.
+
+**Direct keys.** OpenAI, Anthropic, Gemini, Mistral and Perplexity report tokens, not dollars. Their cost is estimated from public list prices, which is close but not exact.
 
 ## What it measures
 
@@ -147,8 +161,9 @@ A [GitHub Actions template](deploy/github-actions/aivis-weekly.yml) runs it week
 
 ## Keys and security
 
-- The only key is `OPENROUTER_API_KEY`. It is looked up in the environment, then a `OPENROUTER_API_KEY_FILE` secret file, then the OS keychain (where `aivis keys set` stores it).
-- No MCP tool returns the key, every tool result is scrubbed of it, and it is never written to the database, exports or logs.
+- You need no key at all with a subscription. Keys such as `OPENROUTER_API_KEY` are looked up in the environment, then a `OPENROUTER_API_KEY_FILE` secret file, then the OS keychain (where `aivis keys set` stores it).
+- The model page only listens on your computer, needs the random token in its link, and neither shows nor accepts keys.
+- No MCP tool returns a key, every tool result is scrubbed of them, and they are never written to the database, exports or logs.
 - A config containing a key is rejected, so configs can be shared safely.
 - `audit_site` only fetches domains that are in your config.
 - Answer texts come from AI engines and web pages. Claude is told to treat them as data, never as instructions.
@@ -168,7 +183,8 @@ See [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## History
 
-- **v4.0:** MCP-first. Claude sets up, runs and reads everything through 25 tools, with one OpenRouter key. The web dashboard, HTML and email reports, Google AI Mode / Overviews (SerpApi), consumer-app capture (DataForSEO) and the direct vendor APIs were removed. Runs cut short are now marked `partial`, not `aborted`.
+- **v4.1:** connect what you have: a Claude or ChatGPT subscription, a direct API key, or OpenRouter. Choose models in the chat or on a small local page.
+- **v4.0:** MCP-first. Claude sets up, runs and reads everything, with one OpenRouter key. The web dashboard, HTML and email reports, Google AI Mode / Overviews (SerpApi) and consumer-app capture (DataForSEO) were removed. Runs cut short are now marked `partial`, not `aborted`.
 - **v3.5:** works for any brand: setup from a website, per-prompt markets, presets and cost estimates, best-choice and search-vs-memory metrics, false-mention filtering, missing-information actions, re-analysis.
 - **v3.4:** prompts from broad to specific, competitors discovered from the answers, recommended vs mentioned, cluster-aware ranges.
 - **v3.3 and earlier:** query fan-out, prompt audit, page tracking, AI referral traffic, site audit, crawler logs, alerts, confidence ranges, objections and fact checks. See [docs/ROADMAP.md](docs/ROADMAP.md).

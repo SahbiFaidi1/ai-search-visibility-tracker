@@ -17,6 +17,13 @@ from .secrets import get_secret, warn_if_insecure
 # Environment variable holding each provider type's key.
 DEFAULT_KEY_ENV = {
     "openrouter": "OPENROUTER_API_KEY",
+    "openai": "OPENAI_API_KEY",
+    "anthropic": "ANTHROPIC_API_KEY",
+    "gemini": "GEMINI_API_KEY",
+    "perplexity": "PERPLEXITY_API_KEY",
+    "mistral": "MISTRAL_API_KEY",
+    "claude_code": None,   # signed in with a subscription, no key
+    "codex": None,
     "mock": None,
 }
 
@@ -349,7 +356,8 @@ def config_from_dict(raw: dict[str, Any], base_dir: str | Path = ".") -> Config:
     every = _providers(raw.get("providers"))
     supported = [p for p in every if p.type in DEFAULT_KEY_ENV]
     if not supported:
-        raise ConfigError("No OpenRouter engine in the config. Add an entry with `type: openrouter` and `models: [...]`.")
+        raise ConfigError("No supported engine in the config. Choose models with `aivis models`, or add an entry with a "
+                          f"`type` ({', '.join(t for t in DEFAULT_KEY_ENV if t != 'mock')}) and `models: [...]`.")
     return Config(
         brand=brand,
         competitors=competitors,

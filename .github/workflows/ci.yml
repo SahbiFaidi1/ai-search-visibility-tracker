@@ -32,7 +32,7 @@ jobs:
           aivis show --json > report.json
           python -c "import json; r = json.load(open('report.json')); assert r['ranking'] and r['actions']"
           echo '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' | aivis mcp > tools.json
-          python -c "import json; assert len(json.load(open('tools.json'))['result']['tools']) == 25"
+          python -c "import json; assert len(json.load(open('tools.json'))['result']['tools']) == 28"
 
   docker:
     runs-on: ubuntu-latest

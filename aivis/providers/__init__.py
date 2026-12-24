@@ -1,4 +1,4 @@
-"""Provider registry. Every engine runs through OpenRouter; `mock` is for tests and the demo."""
+"""Provider registry: one adapter per way of connecting to an AI engine (see connections.py)."""
 from __future__ import annotations
 
 from ..config import ProviderConfig, RunConfig
@@ -6,6 +6,13 @@ from .base import Provider, ProviderError
 
 REGISTRY: dict[str, str] = {
     "openrouter": "aivis.providers.openrouter_provider:OpenRouterProvider",
+    "openai": "aivis.providers.openai_provider:OpenAIProvider",
+    "anthropic": "aivis.providers.anthropic_provider:AnthropicProvider",
+    "gemini": "aivis.providers.gemini_provider:GeminiProvider",
+    "perplexity": "aivis.providers.perplexity_provider:PerplexityProvider",
+    "mistral": "aivis.providers.mistral_provider:MistralProvider",
+    "claude_code": "aivis.providers.cli_provider:ClaudeCodeProvider",   # the user's Claude subscription
+    "codex": "aivis.providers.cli_provider:CodexProvider",              # the user's ChatGPT subscription
     "mock": "aivis.providers.mock:MockProvider",   # offline, for tests and the demo
 }
 

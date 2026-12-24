@@ -34,7 +34,8 @@ def cmd_init(args) -> None:
             secure_file(d)
     print("\nNext:")
     print("  1. edit config.yaml: brand, competitors, prompts, engines")
-    print("  2. add keys (input is hidden, nothing is echoed):  aivis keys set OPENROUTER_API_KEY")
+    print("  2. aivis connections   shows what you can connect: a Claude or ChatGPT subscription, or an API key")
+    print("     (keys are typed into a hidden prompt, e.g. aivis keys set OPENROUTER_API_KEY)")
     print(f"     stored in {'your OS keychain' if keychain_available() else '.env (chmod 600)'}; see `aivis keys --help`")
     print("  3. aivis run --dry-run   ->   aivis check   ->   aivis run --summary")
 
@@ -67,6 +68,10 @@ def cmd_run(args) -> None:
             key = "ok" if e["key_set"] else f"MISSING {e['key_env']}"
             print(f"  {e['id']:<34} {e['type']:<12} {str(e['model'] or '-'):<30} {e['calls']:>5}  {key}")
         print(f"\n{pl['calls']} engine calls + up to {pl['analyst_calls']} analyst calls ({pl['analyst'] or 'auto'}).")
+        if pl["plan_calls"]:
+            print(f"{pl['plan_calls']} of them use your Claude or ChatGPT subscription: no extra cost, but they count against its limits.")
+        if not pl["paid_calls"]:
+            return
         est = pl.get("estimate")
         if est and est["total"] is not None:
             print(f"Estimated cost: about ${est['total']:.2f}, from what these models cost per answer in earlier runs"
@@ -443,6 +448,43 @@ def cmd_mcp(args) -> None:
     Server(config_path=Path(args.config).expanduser().resolve() if args.config else default_config_path()).serve()
 
 
+def cmd_connections(args) -> None:
+    """What is connected, and how to connect the rest."""
+    from .config import default_config_path
+    from .connections import all_status
+    env = (Path(args.config).expanduser() if args.config else default_config_path()).parent / ".env"
+    if env.exists():
+        from dotenv import load_dotenv
+        load_dotenv(env, interpolate=False)
+    for s in all_status(fresh=True):
+        print(f"  {'yes' if s['ready'] else 'no ':<4} {s['name']:<36} " + (s["paid_by"] if s["ready"] else f"{s['reason']} {s['fix']}"))
+    print("\nAny one is enough. Choose models with: aivis models")
+
+
+def cmd_models(args) -> None:
+    """Choose models on a local page, or list what a connection offers."""
+    from .config import default_config_path
+    from .connections import list_models
+    if args.connection:
+        try:
+            for m in list_models(args.connection, args.search or ""):
+                print(f"  {m['id']:<44} {m['name']}")
+        except (ValueError, OSError) as e:
+            sys.exit(str(e))
+        return
+    from .picker import make_server
+    path = Path(args.config).expanduser().resolve() if args.config else default_config_path()
+    srv, url = make_server(path)
+    print(f"Choose your models here (only opens on this computer):\n  {url}\nPress Ctrl-C when you are done.", flush=True)
+    if not args.no_browser:
+        import webbrowser
+        webbrowser.open(url)
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        pass
+
+
 def cmd_export(args) -> None:
     from .metrics import compute_metrics
     from .store import Store
@@ -485,18 +527,22 @@ def cmd_setup(args) -> None:
     out.parent.mkdir(parents=True, exist_ok=True)
     if out.exists() and not args.force:
         sys.exit(f"{out} exists. Use -o other.yaml, or --force to overwrite it.")
-    example = Path(__file__).resolve().parent / "examples" / "config.example.yaml"
+    import yaml
+    from .config import config_from_dict
+    from .connections import pending_path, starting_config
     try:
-        llm = build_analyst(load_config(example), [], print)
-    except ProviderError as e:
+        template = starting_config(out)
+        llm = build_analyst(config_from_dict(yaml.safe_load(template)), [], print)
+    except (ProviderError, ValueError) as e:
         sys.exit(str(e))
     if llm is None:
-        sys.exit("setup needs an analyst model: run `aivis keys set OPENROUTER_API_KEY` first.")
+        sys.exit("setup needs a model to read the site. `aivis connections` shows what you can connect.")
     try:
-        text, prof = setup(args.domain, llm, example, n_prompts=args.count)
+        text, prof = setup(args.domain, llm, template=template, n_prompts=args.count)
     except ValueError as e:
         sys.exit(str(e))
     out.write_text(text)
+    pending_path(out).unlink(missing_ok=True)
     cfg = load_config(out)
     print(f"\nWrote {out}: {len(cfg.prompts)} prompts, {len(cfg.competitors)} competitors, {len(cfg.brand.facts)} facts.")
     from .promptaudit import audit_prompts
@@ -724,6 +770,14 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--top", type=int, default=20)
     p.add_argument("--json", action="store_true")
     p.set_defaults(fn=cmd_traffic)
+
+    sub.add_parser("connections", help="which AI accounts are connected, and how to connect the others").set_defaults(fn=cmd_connections)
+
+    p = sub.add_parser("models", help="choose the models to ask, on a small local page")
+    p.add_argument("connection", nargs="?", help="only list this connection's models, e.g. codex")
+    p.add_argument("--search", help="filter the list")
+    p.add_argument("--no-browser", action="store_true", help="print the link without opening it")
+    p.set_defaults(fn=cmd_models)
 
     sub.add_parser("mcp", help="MCP server over stdio: set up, run and read results from Claude").set_defaults(fn=cmd_mcp)
 

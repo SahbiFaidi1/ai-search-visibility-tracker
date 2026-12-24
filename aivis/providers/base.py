@@ -29,6 +29,11 @@ class Provider(ABC):
     can_judge: bool = True
     #: default model when config omits one
     default_model: Optional[str] = None
+    #: the product people know this engine as; labels read "<product_name> (<model>)"
+    product_name: Optional[str] = None
+    #: how a call is paid for: "reported" (the API returns its cost), "estimated" (worked out from tokens and list
+    #: prices), "plan" (the user's own subscription: no dollar cost, counts against its usage limits) or "free"
+    billing: str = "free"
     #: python package required (for a friendly install hint)
     sdk_package: Optional[str] = None
     #: does the adapter need cfg.api_key to be set
@@ -41,6 +46,8 @@ class Provider(ABC):
         self.web_search = bool(cfg.web_search and self.supports_web_search)
         if cfg.label:
             self.label = cfg.label
+        elif self.product_name and self.model:
+            self.label = f"{self.product_name} ({self.model})"
         if self.needs_api_key and not cfg.api_key:
             raise ProviderError(
                 f"Provider '{cfg.id}' ({cfg.type}) needs an API key. "
@@ -56,6 +63,10 @@ class Provider(ABC):
             text, citations, raw, usage = self._query(prompt)
         finally:
             Provider._where.value = (None, None)
+        usage = dict(usage or {})
+        if self.billing == "estimated" and usage.get("cost_usd") is None:
+            usage["cost_usd"] = self._price(usage)
+            usage["cost_estimated"] = True
         latency = int((time.perf_counter() - started) * 1000)
         return Answer(provider_id=self.cfg.id, model=self.model, prompt_id="", prompt_text=prompt,
                       category="", repeat_index=0, text=text or "", citations=citations,
@@ -87,6 +98,14 @@ class Provider(ABC):
             Provider._cost_local.value = float(value) if value is not None else None
         except (TypeError, ValueError):
             Provider._cost_local.value = None
+
+    def _price(self, usage: dict[str, Any]) -> float:
+        from ..pricing import estimate_cost
+        return estimate_cost(self.cfg.type, self.model, usage)
+
+    def _note_tokens(self, usage: dict[str, Any]) -> None:
+        """Cost of a complete() call for providers that report tokens but no price."""
+        self._note_cost(self._price(usage))
 
     def last_cost(self) -> Optional[float]:
         return getattr(Provider._cost_local, "value", None)

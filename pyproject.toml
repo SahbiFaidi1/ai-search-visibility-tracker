@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "aivis"
-version = "4.0.0"
-description = "AI search visibility tracker for Claude (MCP): how your brand ranks against competitors in ChatGPT, Claude, Gemini, Perplexity, Grok and any model on OpenRouter, with one OpenRouter key."
+version = "4.1.0"
+description = "AI search visibility tracker for Claude (MCP): how your brand ranks against competitors in ChatGPT, Claude, Gemini, Perplexity, Grok and more, using the AI subscription or API key you already have."
 requires-python = ">=3.10"
 license = "MIT"
 readme = "README.md"
@@ -14,10 +14,15 @@ dependencies = [
   "pyyaml>=6.0",
   "python-dotenv>=1.0",
   "keyring>=25",
-  "openai>=3.0",          # OpenRouter speaks the OpenAI API
+  "openai>=3.0",          # OpenAI, and OpenRouter, which speaks the same API
 ]
 
 [project.optional-dependencies]
+anthropic = ["anthropic>=1.0"]
+gemini = ["google-genai>=2.0"]
+mistral = ["mistralai>=2.0"]
+perplexity = ["perplexityai>=0.40"]
+all = ["anthropic>=1.0", "google-genai>=2.0", "mistralai>=2.0", "perplexityai>=0.40"]
 google = ["google-auth>=2.0", "requests>=2.31"]   # GA4 / Search Console import in `aivis traffic`
 dev = ["pytest>=8"]
 

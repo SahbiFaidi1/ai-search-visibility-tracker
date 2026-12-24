@@ -2,6 +2,7 @@
 then the analyst pass (sentiment, perception, competitor discovery) on every answer."""
 from __future__ import annotations
 
+import random
 import threading
 import time
 import traceback
@@ -16,7 +17,7 @@ from .models import Answer
 from .providers import build_provider
 from .providers.base import Provider, ProviderError
 from .providers.mock import MockProvider
-from .providers.serp_providers import NO_OVERVIEW
+from .metrics import NO_OVERVIEW_PREFIX as NO_OVERVIEW  # stored answers from older Google AI Overview runs
 from .secrets import get_secret, known_values, redact
 from .store import Store
 
@@ -83,10 +84,58 @@ def build_analyst(cfg: Config, provs: list[Provider], log: Progress) -> Optional
     return judge
 
 
+PRESETS = {
+    # name: (prompts, repeats). None = every prompt in the config.
+    "quick": (20, 1),      # a balanced sample, one answer each: is anything there at all?
+    "standard": (None, 1),  # every prompt once: a ranking you can act on
+    "thorough": (None, 3),  # every prompt three times: stable per-prompt and per-engine results
+}
+
+
+def select_prompts(prompts: list[Prompt], limit: Optional[int]) -> list[Prompt]:
+    """The first `limit` prompts of a balanced sample: discovery prompts alternate between wide, segment and
+    niche (and comparison/branded ones come last), so a small run still covers the whole funnel. Deterministic,
+    so `--resume` with the same limit selects the same prompts."""
+    if not limit or limit >= len(prompts):
+        return list(prompts)
+    groups: dict[str, list[Prompt]] = {}
+    for p in prompts:
+        key = p.breadth or ("other" if p.category == "discovery" else "zz-" + p.category)
+        groups.setdefault(key, []).append(p)
+    order = sorted(groups, key=lambda k: ({"wide": 0, "segment": 1, "niche": 2, "other": 3}.get(k, 9), k))
+    out: list[Prompt] = []
+    while len(out) < limit:
+        for k in order:
+            if groups[k] and len(out) < limit:
+                out.append(groups[k].pop(0))
+    return out
+
+
+def cost_estimate(store: Store, engines: list[Any], calls_per_engine: int, analyst_calls: int,
+                  analyst_model: Optional[str]) -> dict[str, Any]:
+    """Expected cost from what the same models cost per answer in earlier runs in this database.
+    Engines with no history are listed as unknown rather than guessed."""
+    hist = store.cost_history()
+    rows, total, unknown = [], 0.0, []
+    for e in engines:
+        h = hist["engines"].get(e["model"] or "")
+        if h:
+            est = h["avg"] * calls_per_engine
+            total += est
+            rows.append({"id": e["id"], "per_call": h["avg"], "estimate": round(est, 2), "from_answers": h["n"]})
+        else:
+            unknown.append(e["id"])
+    a = hist["analyst"].get(analyst_model or "") or hist["analyst"].get("*")
+    if analyst_calls and a:
+        total += a["avg"] * analyst_calls
+    return {"engines": rows, "unknown": unknown, "analyst_per_call": a["avg"] if a else None,
+            "total": round(total, 2) if rows else None}
+
+
 def plan(cfg: Config, *, providers: Optional[list[str]] = None, limit: Optional[int] = None,
          repeats: Optional[int] = None) -> dict[str, Any]:
     """What a run would do, without calling anything (used by `aivis run --dry-run`)."""
-    prompts = cfg.prompts[:limit] if limit else cfg.prompts
+    prompts = select_prompts(cfg.prompts, limit)
     n_rep = repeats or cfg.run.repeats
     engines = [pc for pc in cfg.enabled_providers if not providers or _selected(pc.id, providers)]
     rows = []
@@ -95,8 +144,40 @@ def plan(cfg: Config, *, providers: Optional[list[str]] = None, limit: Optional[
         rows.append({"id": pc.id, "type": pc.type, "model": pc.model or pc.options.get("engine"), "calls": len(prompts) * n_rep,
                      "key_env": ", ".join(missing) or pc.key_env_name, "key_set": not missing})
     calls = sum(r["calls"] for r in rows)
+    analyst_calls = calls if cfg.analysis.enabled else 0
+    apc = cfg.provider(cfg.analysis.provider) if cfg.analysis.provider else None
+    try:
+        est = cost_estimate(Store(cfg.db_path), rows, len(prompts) * n_rep, analyst_calls, apc.model if apc else None)
+    except Exception:
+        est = None
     return {"prompts": len(prompts), "repeats": n_rep, "engines": rows, "calls": calls,
-            "analyst_calls": calls if cfg.analysis.enabled else 0, "analyst": cfg.analysis.provider}
+            "analyst_calls": analyst_calls, "analyst": cfg.analysis.provider, "estimate": est}
+
+
+def run_analysis(judge: Provider, sem: Any, cfg: Config, question: str, text: str, names: list[str],
+                 tracked: list[str], log: Progress, label: str, attempts: int = 4) -> dict[str, Any]:
+    """One analyst call, retried with backoff on transient errors (rate limits, timeouts, 5xx).
+    Returns the analysis with its reported cost under "cost_usd"."""
+    delay = 3.0
+    for attempt in range(1, attempts + 1):
+        try:
+            with sem:
+                analysis = analyse_answer(judge, cfg.analysis, question, text, names, tracked,
+                                          target=cfg.brand.name, facts=cfg.brand.facts,
+                                          description=cfg.brand.description or "")
+                cost = judge.last_cost()
+            if cost:
+                analysis["cost_usd"] = round(cost, 6)
+            return analysis
+        except Exception as e:
+            msg = f"{type(e).__name__} {e}".lower()
+            transient = any(k in msg for k in ("429", "rate", "timeout", "timed out", "502", "503", "504", "overloaded", "connection"))
+            if not transient or attempt == attempts:
+                raise
+            log(f"  retry analysis {label} in {delay:.0f}s ({type(e).__name__})")
+            time.sleep(delay)
+            delay *= 2
+    return {}
 
 
 def add_missed_mentions(enrichment: dict[str, Any], missed: list[dict[str, str]], text: str) -> list[dict[str, str]]:
@@ -141,9 +222,11 @@ def run_tracking(cfg: Config, *, providers: Optional[list[str]] = None, limit: O
                  repeats: Optional[int] = None, sentiment: Optional[bool] = None, notes: Optional[str] = None,
                  log: Progress = print, store: Optional[Store] = None,
                  on_progress: Optional[Callable[[int, int], None]] = None,
-                 max_cost: Optional[float] = None, resume: Optional[str] = None) -> str:
+                 max_cost: Optional[float] = None, resume: Optional[str] = None,
+                 stop: Optional[threading.Event] = None, on_start: Optional[Callable[[str], None]] = None) -> str:
     """max_cost stops sending new requests once the cost reported by providers reaches it (requests already
-    in flight still finish). resume continues an earlier run: answers it already has are kept, failed ones retried."""
+    in flight still finish). resume continues an earlier run: answers it already has are kept, failed ones retried.
+    `stop` (an Event) stops sending new requests when set; `on_start` gets the run id as soon as it exists."""
     secrets = known_values(cfg.required_secrets(include_disabled=True))
     raw_log = log
 
@@ -154,7 +237,7 @@ def run_tracking(cfg: Config, *, providers: Optional[list[str]] = None, limit: O
     provs = build_providers(cfg, providers, log)
     if not provs:
         raise ProviderError("No usable providers. Check config.yaml and .env, then run `aivis check`.")
-    prompts: list[Prompt] = cfg.prompts[:limit] if limit else cfg.prompts
+    prompts: list[Prompt] = select_prompts(cfg.prompts, limit)
     n_rep = repeats or cfg.run.repeats
     use_analysis = cfg.analysis.enabled if sentiment is None else sentiment
     judge = build_analyst(cfg, provs, log) if use_analysis else None
@@ -170,11 +253,18 @@ def run_tracking(cfg: Config, *, providers: Optional[list[str]] = None, limit: O
         run_id = resume
         for a in store.answers(run_id):
             have.add((a["provider_id"], a["prompt_id"], a.get("repeat_index") or 0))
-            spent["usd"] += float(a["usage"].get("cost_usd") or 0)
+            spent["usd"] += float(a["usage"].get("cost_usd") or 0) + float((a.get("analysis") or {}).get("cost_usd") or 0)
         store.update_run_config(run_id, _snapshot(cfg, provs))
     else:
         run_id = store.create_run(cfg.brand.name, _snapshot(cfg, provs), notes)
-    jobs = [(p, pr, r) for pr in prompts for r in range(n_rep) for p in provs if (p.cfg.id, pr.id, r) not in have]
+    if on_start:
+        on_start(run_id)
+    order = list(prompts)
+    if max_cost is not None:
+        # A budget may stop the run early. Shuffled (with a fixed seed, so a resume keeps the order), the prompts
+        # that do get answered are a fair sample of wide, segment and niche, not just the first ones in the file.
+        random.Random(7).shuffle(order)
+    jobs = [(p, pr, r) for r in range(n_rep) for pr in order for p in provs if (p.cfg.id, pr.id, r) not in have]
     total = len(jobs)
     log(f"Run {run_id}: {len(prompts)} prompts x {len(provs)} engines x {n_rep} repeat(s) = {total} calls"
         + (f" ({len(have)} already stored)" if resume else "")
@@ -201,10 +291,15 @@ def run_tracking(cfg: Config, *, providers: Optional[list[str]] = None, limit: O
                 if broken and streak[p.cfg.id] == 5:
                     streak[p.cfg.id] = 6
                     log(f"  {p.cfg.id} failed 5 times in a row; skipping its remaining prompts.")
-                if over or broken:
+                halted = stop is not None and stop.is_set()
+                if halted and not spent.get("halted"):
+                    spent["halted"] = True
+                    log("Stop requested. No further requests are sent.")
+                if over or broken or halted:
                     skipped["n"] += 1
                     return
-            ans = _with_retries(lambda: p.query(prompt.text), cfg.run.retries, log, label)
+            ans = _with_retries(lambda: p.query(prompt.text, country=prompt.country, language=prompt.language),
+                                cfg.run.retries, log, label)
             with lock:  # counted before the next request for this engine may start
                 spent["usd"] += float(ans.usage.get("cost_usd") or 0)
                 streak[p.cfg.id] = streak[p.cfg.id] + 1 if (ans.error or not ans.text) else 0
@@ -219,12 +314,18 @@ def run_tracking(cfg: Config, *, providers: Optional[list[str]] = None, limit: O
         if judge and ans.ok and not (ans.text or "").startswith(NO_OVERVIEW):  # nothing to analyse
             names = [m["brand"] for m in enrichment["mentions"]]
             try:
-                with judge_sem:
-                    analysis = analyse_answer(judge, cfg.analysis, prompt.text, ans.text, names, tracked,
-                                              target=cfg.brand.name, facts=cfg.brand.facts,
-                                              description=cfg.brand.description or "")
+                analysis = run_analysis(judge, judge_sem, cfg, prompt.text, ans.text, names, tracked, log, label)
+                if analysis.get("cost_usd"):
+                    with lock:
+                        spent["usd"] += analysis["cost_usd"]
             except Exception as e:
-                log(f"  analysis failed for {label}: {type(e).__name__}: {str(e)[:100]}")
+                log(f"  analysis failed for {label}: {type(e).__name__}: {redact(str(e), secrets)[:100]}")
+            drop = set(analysis.get("not_the_brand") or [])
+            if drop:
+                enrichment["mentions"] = [m for m in enrichment["mentions"] if m["brand"] not in drop]
+                for i, m in enumerate(enrichment["mentions"], start=1):
+                    m["position"] = i
+                log(f"  {label}: not counted, name means something else here: {', '.join(sorted(drop))}")
             added = add_missed_mentions(enrichment, analysis.pop("missed", None) or [], ans.text or "")
             if added:
                 analysis["name_variants"] = added
@@ -256,7 +357,7 @@ def run_tracking(cfg: Config, *, providers: Optional[list[str]] = None, limit: O
     if status == "done" and total and done["err"] == total:
         status = "failed"
     if status == "done" and skipped["n"]:
-        status = "aborted"   # partial: usable, and `aivis run --resume` completes it
+        status = "partial"   # usable, and `aivis run --resume` completes it
     store.finish_run(run_id, status)
     log(f"Finished {run_id} ({status}): {done['n'] - done['err']} ok, {done['err']} errors"
         + (f", {skipped['n']} not sent (finish with: aivis run --resume {run_id})" if skipped["n"] else "")
@@ -293,3 +394,91 @@ def check_providers(cfg: Config, only: Optional[list[str]] = None, log: Progress
             results[pc.id] = redact(f"FAILED  {type(e).__name__}: {str(e)[:200]}", secrets)
             log(f"  {pc.id:<{width}} FAILED  {type(e).__name__}: {str(e)[:200]}")
     return results
+
+
+def reanalyse(cfg: Config, run_id: str, *, scope: str = "missing", max_cost: Optional[float] = None,
+              log: Progress = print, store: Optional[Store] = None) -> dict[str, Any]:
+    """Run the analyst again on a stored run, without asking the engines again.
+
+    scope "missing": answers with no analysis, or that mention a tracked brand the analysis has no label for
+    (e.g. a competitor added after the run, or an analysis lost to a rate limit). "old": also answers analysed
+    by an earlier analysis version. "all": every answer. Mentions are re-detected with the current brand list
+    first, so the analysis sees every tracked brand."""
+    from .discover import rescan
+    store = store or Store(cfg.db_path)
+    if not store.get_run(run_id):
+        raise ProviderError(f"No run {run_id}.")
+    rescan(store, run_id, cfg)
+    judge = build_analyst(cfg, [], log)
+    if judge is None:
+        raise ProviderError("No analyst available. Set analysis.provider in config.yaml and its key.")
+    from .judge import ANALYSIS_VERSION
+    tracked = [b.name for b in cfg.brands]
+    secrets = known_values(cfg.required_secrets(include_disabled=True))
+
+    def wanted(a: dict[str, Any]) -> bool:
+        if a.get("error") or not (a.get("text") or "").strip() or (a.get("text") or "").startswith(NO_OVERVIEW):
+            return False
+        an = a["analysis"] or {}
+        if scope == "all" or not an:
+            return True
+        if scope == "old" and (an.get("v") or 1) < ANALYSIS_VERSION:
+            return True
+        roles = an.get("roles") or {}
+        return any(m["brand"] not in roles for m in a["mentions"])
+
+    todo = [a for a in store.answers(run_id) if wanted(a)]
+    log(f"Re-analysing {len(todo)} answer(s) of run {run_id} with {judge.cfg.id}"
+        + (f", budget ${max_cost:.2f}" if max_cost else ""))
+    sem = threading.BoundedSemaphore(max(2, cfg.run.per_provider_concurrency))
+    lock = threading.Lock()
+    state = {"usd": 0.0, "done": 0, "failed": 0, "skipped": 0}
+
+    def one(a: dict[str, Any]) -> None:
+        with lock:
+            if (max_cost is not None and state["usd"] >= max_cost) or state.get("stop"):
+                state["skipped"] += 1
+                return
+        names = [m["brand"] for m in a["mentions"]]
+        label = f"{a['provider_id']}/{a['prompt_id']}"
+        try:
+            analysis = run_analysis(judge, sem, cfg, a["prompt_text"], a["text"], names, tracked, log, label)
+        except Exception as e:
+            msg = redact(str(e), secrets)
+            with lock:
+                state["failed"] += 1
+                fatal = any(x in msg.lower() for x in ("402", "more credits", "401", "invalid api key", "unauthorized"))
+                first = fatal and not state.get("stop")
+                if fatal:
+                    state["stop"] = msg[:200]
+            if first:
+                log(f"  stopping: {msg[:200]}")
+            elif not fatal:
+                log(f"  analysis failed for {label}: {type(e).__name__}: {msg[:120]}")
+            return
+        enrichment = {"mentions": a["mentions"], "citations": a["citations"]}
+        drop = set(analysis.get("not_the_brand") or [])
+        if drop:
+            enrichment["mentions"] = [m for m in a["mentions"] if m["brand"] not in drop]
+            for i, m in enumerate(enrichment["mentions"], start=1):
+                m["position"] = i
+        added = add_missed_mentions(enrichment, analysis.pop("missed", None) or [], a["text"])
+        if added:
+            analysis["name_variants"] = added
+        sentiment = analysis.pop("sentiment", {})
+        store.update_answer(a["id"], enrichment, analysis)
+        store.update_sentiment(a["id"], sentiment)
+        with lock:
+            state["usd"] += float(analysis.get("cost_usd") or 0)
+            state["done"] += 1
+            if state["done"] % 25 == 0:
+                log(f"  {state['done']}/{len(todo)} done, ${state['usd']:.2f}")
+
+    with ThreadPoolExecutor(max_workers=max(1, cfg.run.concurrency)) as pool:
+        list(pool.map(one, todo))
+    why = "stopped" if state.get("stop") else "budget"
+    log(f"Re-analysed {state['done']} answer(s), {state['failed']} failed"
+        + (f", {state['skipped']} not sent ({why})" if state["skipped"] else "") + f", ${state['usd']:.2f} reported cost")
+    if state.get("stop"):
+        log("Fix the cause above, then run the same command again (with --scope missing or old, answers already done are skipped).")
+    return {"run": run_id, "selected": len(todo), **state}

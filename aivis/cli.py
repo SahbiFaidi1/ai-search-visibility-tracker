@@ -54,6 +54,11 @@ def cmd_run(args) -> None:
     from .runner import plan, run_tracking
     from .providers.base import ProviderError
     cfg = _cfg(args)
+    if getattr(args, "preset", None):
+        from .runner import PRESETS
+        n, r = PRESETS[args.preset]
+        args.limit = args.limit or n
+        args.repeats = args.repeats or r
     if args.dry_run:
         pl = plan(cfg, providers=args.providers, limit=args.limit, repeats=args.repeats)
         print(f"{pl['prompts']} prompts x {pl['repeats']} repeat(s) on {len(pl['engines'])} engine(s)\n")
@@ -62,6 +67,12 @@ def cmd_run(args) -> None:
             key = "ok" if e["key_set"] else f"MISSING {e['key_env']}"
             print(f"  {e['id']:<34} {e['type']:<12} {str(e['model'] or '-'):<30} {e['calls']:>5}  {key}")
         print(f"\n{pl['calls']} engine calls + up to {pl['analyst_calls']} analyst calls ({pl['analyst'] or 'auto'}).")
+        est = pl.get("estimate")
+        if est and est["total"] is not None:
+            print(f"Estimated cost: about ${est['total']:.2f}, from what these models cost per answer in earlier runs"
+                  + (f" (no history for {', '.join(est['unknown'])}; not included)" if est["unknown"] else "") + ".")
+        else:
+            print("Cost estimate: no earlier runs with these models. `aivis run -n 2` measures it for a few cents.")
         return
     try:
         log = (lambda line: print(line, file=sys.stderr)) if args.json else print
@@ -74,7 +85,7 @@ def cmd_run(args) -> None:
         from .store import Store
         _print_json(Store(cfg.db_path), run_id)
         return
-    print(f"\nView it:  aivis dashboard   (run id {run_id})")
+    print(f"\nRun id {run_id}. Ask Claude about it, or: aivis report {run_id}")
     if args.summary:
         _print_summary(cfg, run_id)
 
@@ -154,7 +165,7 @@ def cmd_keys(args) -> None:
     if action == "list":
         from .config import DEFAULT_KEY_ENV
         needed = cfg.required_secrets() if cfg else []
-        others = [n for n in [*DEFAULT_KEY_ENV.values(), "DATAFORSEO_PASSWORD"] if n and n not in needed]
+        others = [n for n in [*DEFAULT_KEY_ENV.values()] if n and n not in needed]
         print(f"{'key':<24} {'status':<14} used by")
         for name in needed + others:
             src = secret_source(name, dotenv)
@@ -219,22 +230,6 @@ def cmd_report(args) -> None:
     from .reporting import markdown_report
     _, m = _run_metrics(args)
     text = markdown_report(m, top=args.top)
-    title = f"AI visibility report: {m['target']}"
-    if args.email:
-        from .reporting import send_email
-        from .secrets import get_secret
-        host = get_secret("SMTP_HOST")
-        if not host:
-            sys.exit("Email needs SMTP settings. Store them with `aivis keys set`: SMTP_HOST, SMTP_USER, "
-                     "SMTP_PASSWORD, and optionally SMTP_PORT (default 587) and SMTP_FROM.")
-        send_email(args.email, title, text, host=host, port=int(get_secret("SMTP_PORT") or 587),
-                   user=get_secret("SMTP_USER"), password=get_secret("SMTP_PASSWORD"), sender=get_secret("SMTP_FROM"))
-        print(f"sent to {', '.join(args.email)}")
-        if not args.out:
-            return
-    if args.html or str(args.out or "").lower().endswith((".html", ".htm")):
-        from .reporting import html_report
-        text = html_report(text, title)
     if args.out:
         out = Path(args.out)
         out.parent.mkdir(parents=True, exist_ok=True)
@@ -442,9 +437,10 @@ def cmd_traffic(args) -> None:
 
 
 def cmd_mcp(args) -> None:
-    """Serve read-only visibility data to MCP clients over stdio."""
-    from .mcp_server import Server
-    Server(_cfg(args)).serve()
+    """Serve the tracker to Claude and other MCP clients over stdio. Starts without a config, so the
+    first setup can happen from the chat (setup_from_website)."""
+    from .mcp_server import Server, default_config_path
+    Server(config_path=Path(args.config).expanduser().resolve() if args.config else default_config_path()).serve()
 
 
 def cmd_export(args) -> None:
@@ -478,47 +474,38 @@ def cmd_export(args) -> None:
     print(f"wrote {out}")
 
 
-def cmd_dashboard(args) -> None:
-    import os
-    from .dashboard.app import LOOPBACK, create_app
-    from .secrets import get_secret
-    cfg = _cfg(args)
-    db = Path(args.db) if args.db else cfg.db_path
-    token = args.token or get_secret("AIVIS_DASHBOARD_TOKEN") or None
-    if args.host not in LOOPBACK and not token:
-        sys.exit(f"Refusing to serve on {args.host} without an access token: anyone on the network could read your "
-                 "data and spend your API credits.\nSet AIVIS_DASHBOARD_TOKEN (e.g. `openssl rand -hex 24`) or pass "
-                 "--token, and put the dashboard behind HTTPS if it leaves your machine.")
-    if token and len(token) < 16:
-        sys.exit("The dashboard token must be at least 16 characters.")
-    if args.debug and args.host not in LOOPBACK:
-        sys.exit("--debug is only allowed on 127.0.0.1 (the debugger can run arbitrary code).")
-    allowed = [h for h in (args.allowed_host or []) + os.environ.get("AIVIS_ALLOWED_HOSTS", "").split(",") if h]
-    app = create_app(db, config_path=cfg.source_path, token=token, read_only=args.read_only,
-                     bind_host=args.host, allowed_hosts=allowed, allow_run=not args.db)
-    mode = ", ".join(m for m in ("read-only" if args.read_only else "", "token required" if token else "") if m)
-    print(f"Dashboard on http://{args.host}:{args.port}  (db: {db}{', ' + mode if mode else ''})", flush=True)
-    if not args.debug:
-        try:
-            from waitress import serve  # production WSGI server, if installed (pip install "aivis[server]")
-        except ImportError:
-            serve = None
-        if serve:
-            serve(app, host=args.host, port=args.port, threads=8)
-            return
-    app.run(host=args.host, port=args.port, debug=args.debug)
-
-
-def cmd_providers(args) -> None:
-    from .providers import REGISTRY, provider_class
-    from .config import DEFAULT_KEY_ENV
-    print(f"{'type':<18} {'engine':<20} {'surface':<8} {'analyst':<8} {'default model':<26} key env")
-    for t in REGISTRY:
-        c = provider_class(t)
-        print(f"{t:<18} {c.label:<20} {c.surface:<8} {'yes' if c.can_judge else 'no':<8} "
-              f"{c.default_model or '-':<26} {DEFAULT_KEY_ENV.get(t) or '-'}")
-    print("\nsurface: api = model API with web search; ui = answer captured from the consumer product.")
-    print("openrouter takes a `models:` list, so one key covers GPT, Claude, Gemini, Grok, Perplexity, DeepSeek, Llama...")
+def cmd_setup(args) -> None:
+    """Draft config.yaml from a website: brand profile, competitors, facts and a wide-to-niche prompt set."""
+    from .config import load_config
+    from .onboard import setup
+    from .providers.base import ProviderError
+    from .runner import build_analyst, plan
+    from .config import default_config_path
+    out = Path(args.output).expanduser() if args.output else Path(args.config).expanduser() if args.config else default_config_path()
+    out.parent.mkdir(parents=True, exist_ok=True)
+    if out.exists() and not args.force:
+        sys.exit(f"{out} exists. Use -o other.yaml, or --force to overwrite it.")
+    example = Path(__file__).resolve().parent / "examples" / "config.example.yaml"
+    try:
+        llm = build_analyst(load_config(example), [], print)
+    except ProviderError as e:
+        sys.exit(str(e))
+    if llm is None:
+        sys.exit("setup needs an analyst model: run `aivis keys set OPENROUTER_API_KEY` first.")
+    try:
+        text, prof = setup(args.domain, llm, example, n_prompts=args.count)
+    except ValueError as e:
+        sys.exit(str(e))
+    out.write_text(text)
+    cfg = load_config(out)
+    print(f"\nWrote {out}: {len(cfg.prompts)} prompts, {len(cfg.competitors)} competitors, {len(cfg.brand.facts)} facts.")
+    from .promptaudit import audit_prompts
+    res = audit_prompts(cfg)
+    print(f"Prompt check: {res.get('score', '?')}/100. Details: aivis prompts -c {out}")
+    pl = plan(cfg)
+    est = (pl.get("estimate") or {}).get("total")
+    print(f"A standard run: {pl['calls']} engine calls" + (f", about ${est:.2f}" if est else "") + ".")
+    print(f"\nNext: review {out}, then  aivis run -c {out} -n 2  (smoke test)  and  aivis run -c {out} --preset standard")
 
 
 def cmd_suggest(args) -> None:
@@ -551,7 +538,7 @@ def cmd_discover(args) -> None:
     from .store import Store
     cfg = _cfg(args)
     store = Store(cfg.db_path)
-    done = [r["id"] for r in store.list_runs() if r["status"] in ("done", "aborted") and r.get("brand") == cfg.brand.name]
+    done = [r["id"] for r in store.list_runs() if r["status"] in ("done", "partial", "aborted") and r.get("brand") == cfg.brand.name]
     run_ids = [args.run_id] if args.run_id else done[:max(1, args.runs)]
     if not run_ids or not all(store.get_run(r) for r in run_ids):
         sys.exit("run not found. Run `aivis run` first.")
@@ -572,6 +559,12 @@ def cmd_discover(args) -> None:
                   f"{(c['domains'] or ['?'])[0]}")
         if res["below_threshold"]:
             print(f"\n  ({res['below_threshold']} more named too rarely to count)")
+    if not args.json and (res.get("missing_domains") or res.get("missing_aliases")):
+        print("\nAlso check the brands you already track (add these by hand in config.yaml):")
+        for b, doms in (res.get("missing_domains") or {}).items():
+            print(f"  {b}: engines cite {', '.join(f'{d} ({n}x)' for d, n in doms)}, which is not in its domains")
+        for b, names in (res.get("missing_aliases") or {}).items():
+            print(f"  {b}: answers also call it {', '.join(sorted(set(names)))}; add as aliases")
     if not args.apply:
         if not args.json and res["candidates"]:
             print("\nAdd them with `aivis discover --apply` (then stored answers are re-scored), or paste:\n")
@@ -582,6 +575,32 @@ def cmd_discover(args) -> None:
     for rid in run_ids:
         out = discover.rescan(store, rid, cfg)
         print(f"added {n} competitor(s) to {cfg.source_path}; re-scored {out['answers']} answers of run {rid}")
+
+
+def cmd_reanalyse(args) -> None:
+    """Run the analyst again on a stored run (no engine calls; costs one analyst call per answer)."""
+    from .runner import reanalyse
+    from .store import Store
+    cfg = _cfg(args)
+    store = Store(cfg.db_path)
+    run_id = args.run_id or store.latest_run_id()
+    if not run_id or not store.get_run(run_id):
+        sys.exit("run not found")
+    if args.dry_run:
+        from .judge import ANALYSIS_VERSION
+        from . import discover
+        discover.rescan(store, run_id, cfg)
+        rows = [a for a in store.answers(run_id) if not a.get("error") and (a.get("text") or "").strip()]
+        miss = [a for a in rows if not a["analysis"] or any(m["brand"] not in (a["analysis"].get("roles") or {}) for m in a["mentions"])]
+        old = [a for a in rows if (a["analysis"].get("v") or 1) < ANALYSIS_VERSION]
+        print(f"run {run_id}: {len(rows)} answers; missing labels: {len(miss)}; older analysis version: {len(old)}")
+        print("  --scope missing re-analyses the first group, --scope old both, --scope all every answer.")
+        return
+    from .providers.base import ProviderError
+    try:
+        reanalyse(cfg, run_id, scope=args.scope, max_cost=args.max_cost)
+    except ProviderError as e:
+        sys.exit(str(e))
 
 
 def cmd_rescan(args) -> None:
@@ -599,25 +618,6 @@ def cmd_rescan(args) -> None:
     for b, (old, new) in out["mentions"].items():
         if old != new:
             print(f"  {b}: {old} -> {new} answers")
-
-
-def cmd_demo(args) -> None:
-    """Fill a separate demo database with mock answers for your brand, so the dashboard can be
-    explored before any key is set. Nothing is sent anywhere."""
-    from dataclasses import replace
-    from .config import AnalysisConfig, ProviderConfig
-    from .runner import run_tracking
-    cfg = _cfg(args)
-    from .store import Store
-    names = ["ChatGPT", "Claude", "Gemini", "Perplexity", "Grok", "Google AI Mode"]
-    seed = len(Store(cfg.db_path.with_name("demo.db")).list_runs())
-    provs = [ProviderConfig(id=f"demo-{n.lower().replace(' ', '-')}", type="mock", label=f"{n} (demo)",
-                            options={"seed": seed}) for n in names]
-    demo = replace(cfg, providers=provs, db_path=cfg.db_path.with_name("demo.db"),
-                   analysis=AnalysisConfig(provider=provs[0].id))
-    run_tracking(demo, log=lambda s: None, notes="demo data (mock)")
-    print(f"Demo run written to {demo.db_path}")
-    print(f"View it:  aivis dashboard --db {demo.db_path}")
 
 
 def cmd_schedule(args) -> None:
@@ -657,7 +657,7 @@ def _q(p) -> str:
 
 def main(argv: list[str] | None = None) -> None:
     ap = argparse.ArgumentParser(prog="aivis", description="Track how your brand ranks in AI search engines.")
-    ap.add_argument("-c", "--config", default=None, help="path to config.yaml (default: $AIVIS_CONFIG or ./config.yaml)")
+    ap.add_argument("-c", "--config", default=None, help="config file (default: $AIVIS_CONFIG, ./config.yaml if it exists, else ~/.aivis/config.yaml)")
     ap.add_argument("--version", action="version", version=f"aivis {__version__}")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
@@ -669,7 +669,9 @@ def main(argv: list[str] | None = None) -> None:
 
     p = sub.add_parser("run", help="run all prompts against all enabled providers")
     p.add_argument("-p", "--providers", nargs="*", help="only these provider ids")
-    p.add_argument("-n", "--limit", type=int, help="only the first N prompts (smoke test)")
+    p.add_argument("-n", "--limit", type=int, help="only N prompts, a balanced sample of wide/segment/niche (smoke test)")
+    p.add_argument("--preset", choices=["quick", "standard", "thorough"],
+                   help="quick: 20 prompts once; standard: every prompt once; thorough: every prompt 3 times")
     p.add_argument("-r", "--repeats", type=int, help="override run.repeats")
     p.add_argument("--no-sentiment", "--no-analysis", dest="no_sentiment", action="store_true",
                    help="skip the analyst (sentiment, perception, competitor discovery)")
@@ -698,9 +700,6 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("run_id", nargs="?")
     p.add_argument("-o", "--out", help="write to a file instead of stdout")
     p.add_argument("--top", type=int, default=10)
-    p.add_argument("--html", action="store_true", help="HTML instead of Markdown (also chosen by an .html file name)")
-    p.add_argument("--email", action="append", metavar="ADDRESS",
-                   help="send the report by email (repeatable); SMTP settings come from `aivis keys`")
     p.set_defaults(fn=cmd_report)
 
     p = sub.add_parser("prompts", help="check the prompt set for bias and coverage problems")
@@ -726,7 +725,7 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--json", action="store_true")
     p.set_defaults(fn=cmd_traffic)
 
-    sub.add_parser("mcp", help="MCP server over stdio for Claude, Cursor and other clients (read-only)").set_defaults(fn=cmd_mcp)
+    sub.add_parser("mcp", help="MCP server over stdio: set up, run and read results from Claude").set_defaults(fn=cmd_mcp)
 
     p = sub.add_parser("alerts", help="compare a run with the previous one; exit 2 on drops (for cron / CI)")
     p.add_argument("run_id", nargs="?")
@@ -751,18 +750,6 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--json", action="store_true")
     p.set_defaults(fn=cmd_logs)
 
-    p = sub.add_parser("dashboard", help="serve the web dashboard")
-    p.add_argument("--host", default="127.0.0.1")
-    p.add_argument("--port", type=int, default=5050)
-    p.add_argument("--debug", action="store_true")
-    p.add_argument("--db", help="open another database (e.g. data/demo.db); disables Run now")
-    p.add_argument("--token", help="access token (prefer the AIVIS_DASHBOARD_TOKEN env var); required off localhost")
-    p.add_argument("--read-only", action="store_true", help="no Run now, no deleting, no key editing")
-    p.add_argument("--allowed-host", action="append", help="extra Host header to accept (e.g. a LAN name)")
-    p.set_defaults(fn=cmd_dashboard)
-
-    sub.add_parser("providers", help="list supported provider types").set_defaults(fn=cmd_providers)
-
     p = sub.add_parser("suggest", help="draft prompts and competitors from your brand description")
     p.add_argument("-n", "--count", type=int, default=60, help="discovery prompts to draft (default 60)")
     p.add_argument("-p", "--provider", help="provider id to ask (default: analysis.provider)")
@@ -779,6 +766,21 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--json", action="store_true")
     p.set_defaults(fn=cmd_discover)
 
+    p = sub.add_parser("setup", help="draft config.yaml from your website: brand, competitors, facts, prompts")
+    p.add_argument("domain", help="your website, e.g. example.com")
+    p.add_argument("-o", "--output", help="where to write it (default: ./config.yaml if it exists, else ~/.aivis/config.yaml)")
+    p.add_argument("-n", "--count", type=int, default=60, help="discovery prompts to draft (default 60)")
+    p.add_argument("--force", action="store_true", help="overwrite the output file")
+    p.set_defaults(fn=cmd_setup)
+
+    p = sub.add_parser("reanalyse", aliases=["reanalyze"],
+                       help="run the analyst again on a stored run: labels for new brands, lost or older analyses")
+    p.add_argument("run_id", nargs="?")
+    p.add_argument("--scope", choices=["missing", "old", "all"], default="missing")
+    p.add_argument("--max-cost", type=float, metavar="USD", help="stop once the analyst's reported cost reaches this")
+    p.add_argument("--dry-run", action="store_true", help="count what would be re-analysed, without calls")
+    p.set_defaults(fn=cmd_reanalyse)
+
     p = sub.add_parser("rescan", help="re-score a stored run with the current brand list (no engine calls)")
     p.add_argument("run_id", nargs="?")
     p.set_defaults(fn=cmd_rescan)
@@ -789,8 +791,6 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--store", choices=["auto", "keychain", "dotenv"], default="auto")
     p.add_argument("--stdin", action="store_true", help="read the value from stdin (for scripts) instead of a prompt")
     p.set_defaults(fn=cmd_keys)
-
-    sub.add_parser("demo", help="write mock answers for your brand to data/demo.db (no keys needed)").set_defaults(fn=cmd_demo)
 
     p = sub.add_parser("schedule", help="print a cron line or launchd plist for recurring runs (installs nothing)")
     p.add_argument("--every", choices=["daily", "weekly"], default="weekly")

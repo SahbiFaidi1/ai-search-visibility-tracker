@@ -14,18 +14,9 @@ from .models import Brand
 from .secrets import get_secret, warn_if_insecure
 
 
-# Environment variable holding each provider type's key. Types that need two values
-# (DataForSEO login + password) handle that inside the adapter.
+# Environment variable holding each provider type's key.
 DEFAULT_KEY_ENV = {
-    "openai": "OPENAI_API_KEY",
-    "anthropic": "ANTHROPIC_API_KEY",
-    "gemini": "GEMINI_API_KEY",
-    "perplexity": "PERPLEXITY_API_KEY",
-    "mistral": "MISTRAL_API_KEY",
     "openrouter": "OPENROUTER_API_KEY",
-    "serpapi": "SERPAPI_API_KEY",
-    "dataforseo": "DATAFORSEO_LOGIN",
-    "openai_compatible": None,
     "mock": None,
 }
 
@@ -39,12 +30,18 @@ class Prompt:
     id: str
     text: str
     category: str = "discovery"   # discovery | comparison | branded | ...
-    topic: str = "General"        # free-text grouping shown in the dashboard
+    topic: str = "General"        # free-text grouping used in segments and reports
     tags: list[str] = field(default_factory=list)
     persona: str = ""             # who is asking, e.g. "first-time founder"
     intent: str = ""              # informational | commercial | navigational | transactional | ...
     market: str = ""              # market label for this prompt, e.g. "DE"
     breadth: str = ""             # wide (whole category) | segment (one filter) | niche (specific situation)
+    language: str = ""            # ISO 639-1 language of the prompt, e.g. "fr"; default run.language
+
+    @property
+    def country(self) -> str:
+        """The market as an ISO country code when it is one ("DE"); used to localise web search."""
+        return self.market if len(self.market) == 2 and self.market.isalpha() else ""
 
 
 @dataclass
@@ -67,11 +64,8 @@ class ProviderConfig:
 
     @property
     def secret_names(self) -> list[str]:
-        """Every secret this engine needs (DataForSEO needs a login and a password)."""
-        names = [self.key_env_name] if self.key_env_name else []
-        if self.type == "dataforseo":
-            names.append(self.options.get("password_env") or "DATAFORSEO_PASSWORD")
-        return names
+        """Every secret this engine needs."""
+        return [self.key_env_name] if self.key_env_name else []
 
     @property
     def key_env_name(self) -> Optional[str]:
@@ -116,6 +110,7 @@ class Config:
     source_path: Optional[Path] = None
     dotenv_path: Optional[Path] = None
     raw: dict[str, Any] = field(default_factory=dict)
+    ignored_providers: list[str] = field(default_factory=list)  # entries of engine types this version no longer has
 
     def required_secrets(self, include_disabled: bool = False) -> list[str]:
         """Names of the keys the enabled engines (and the analyst) need, in config order."""
@@ -136,7 +131,10 @@ class Config:
 
     @property
     def enabled_providers(self) -> list[ProviderConfig]:
-        return [p for p in self.providers if p.enabled]
+        """The engines a run asks. The analyst entry (no web search, named in analysis.provider) reads the
+        answers and is not an engine itself, even when it is not marked `enabled: false`."""
+        return [p for p in self.providers if p.enabled
+                and not (p.id == self.analysis.provider and not p.web_search and p.type != "mock")]
 
     def provider(self, provider_id: str) -> Optional[ProviderConfig]:
         return next((p for p in self.providers if p.id == provider_id), None)
@@ -202,6 +200,7 @@ def _prompts(items: Any) -> list[Prompt]:
                 intent=str(item.get("intent") or "").strip().lower(),
                 market=str(item.get("market") or item.get("country") or "").strip().upper(),
                 breadth=_breadth(item.get("breadth")),
+                language=str(item.get("language") or "").strip().lower(),
             ))
         else:
             raise ConfigError(f"Prompt #{i} must be a string or have a text field")
@@ -288,11 +287,22 @@ def _analysis(raw: dict[str, Any]) -> AnalysisConfig:
     )
 
 
+def default_config_path() -> Path:
+    """$AIVIS_CONFIG, else ./config.yaml when it exists, else ~/.aivis/config.yaml. MCP clients start servers
+    from an arbitrary folder, so a fixed home location keeps one setup for Claude and the terminal."""
+    if os.environ.get("AIVIS_CONFIG"):
+        return Path(os.environ["AIVIS_CONFIG"]).expanduser()
+    here = Path("config.yaml")
+    return here.resolve() if here.exists() else Path.home() / ".aivis" / "config.yaml"
+
+
 def load_config(path: str | Path | None = None, env_path: str | Path | None = None) -> Config:
-    """Load config.yaml (or $AIVIS_CONFIG) and the .env next to it."""
-    path = Path(path or os.environ.get("AIVIS_CONFIG") or "config.yaml")
+    """Load the config and the .env next to it. Without a path: $AIVIS_CONFIG, else ./config.yaml when it
+    exists, else ~/.aivis/config.yaml (the location the MCP server and `aivis setup` use)."""
+    path = Path(path).expanduser() if path else default_config_path()
     if not path.exists():
-        raise ConfigError(f"Config file not found: {path}. Run `aivis init` to create one.")
+        raise ConfigError(f"Config file not found: {path}. Ask Claude to set up tracking for your website, "
+                          "or run `aivis setup example.com`.")
     dotenv_path = Path(env_path) if env_path else path.parent / ".env"
     if dotenv_path.exists():
         warn_if_insecure(dotenv_path)
@@ -336,11 +346,16 @@ def config_from_dict(raw: dict[str, Any], base_dir: str | Path = ".") -> Config:
     src = raw.get("sources") or {}
     cats = {str(k).lower().removeprefix("www."): str(v).lower() for k, v in (src.get("categories") or {}).items()}  # keys may carry a path: sifted.eu/rankings
 
+    every = _providers(raw.get("providers"))
+    supported = [p for p in every if p.type in DEFAULT_KEY_ENV]
+    if not supported:
+        raise ConfigError("No OpenRouter engine in the config. Add an entry with `type: openrouter` and `models: [...]`.")
     return Config(
         brand=brand,
         competitors=competitors,
         prompts=_prompts(raw.get("prompts")),
-        providers=_providers(raw.get("providers")),
+        providers=supported,
+        ignored_providers=[f"{p.id} ({p.type})" for p in every if p.type not in DEFAULT_KEY_ENV and p.enabled],
         run=run,
         analysis=_analysis(raw),
         db_path=db_path,

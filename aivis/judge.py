@@ -19,6 +19,10 @@ from .config import AnalysisConfig
 from .providers.base import Provider
 from .sentiment import VALID
 
+ROLES = ("top_pick", "recommended", "mentioned", "advised_against")
+ANALYSIS_VERSION = 2  # 2: top_pick tier, not_the_brand, info_gaps
+RECOMMENDING = ("top_pick", "recommended")
+
 _PROMPT = """You are analysing an AI assistant's answer for a brand-visibility report.
 
 Question the user asked:
@@ -36,12 +40,13 @@ Return ONLY a JSON object with this shape:
 {{
   "brands": {{
     "<tracked brand that is mentioned>": {{
-      "role": "recommended" | "mentioned" | "advised_against",
+      "role": "top_pick" | "recommended" | "mentioned" | "advised_against",
       "sentiment": "positive" | "neutral" | "negative",
       "descriptors": ["<2-5 word phrase>", "..."],
-      "objections": ["<3-8 word argument against this brand>", "..."]
+      "objections": [{{"text": "<3-8 word point>", "kind": "drawback" | "missing_information"}}]
     }}
   }},
+  "not_the_brand": ["<mentioned tracked brand whose name here refers to something else>"],
   "missed_brands": [{{"brand": "<tracked brand>", "quote": "<the exact words the answer uses for it>"}}],
   "other_brands": ["<name>", "..."],
   "fact_checks": [{{"fact": <number>, "verdict": "supported" | "contradicted", "claim": "<what the answer says>"}}]
@@ -51,11 +56,15 @@ Rules:
 - "brands": only the tracked brands listed as mentioned. sentiment = how the answer portrays that brand:
   positive (recommended, praised, ranked top), neutral (listed or described factually), negative (criticised,
   warned against). descriptors = up to 3 short phrases capturing what the answer says about it
-  (e.g. "strong founder network", "pre-seed specialist", "slow decision process").
-- "role": "recommended" if the answer puts the brand forward as an option for what was asked (in a list of
-  suggestions, a shortlist, a top pick). "mentioned" if it only appears in passing: as background, an example,
-  a co-investor, a comparison point, or with the note that it does not fit. "advised_against" if the answer
-  tells the reader not to choose it.
+  (e.g. "easy to set up", "premium price", "strong in enterprise", "slow support").
+- "role": "top_pick" if the answer singles the brand out as its best or first choice, or as one of at most three
+  options it clearly favours over the rest. "recommended" if it is put forward as one option among others
+  (an item in a list of suggestions). "mentioned" if it only appears in passing: as background, an example,
+  a partner or customer, a comparison point, or with the note that it does not fit what was asked.
+  "advised_against" if the answer tells the reader not to choose it.
+- "not_the_brand": tracked brands from the mentioned list whose name in this answer means something else:
+  a common word, a person, a place or another company with the same name (e.g. "apple" the fruit, "notion"
+  the idea). Empty list when every mention is the brand itself. When unsure, leave it out.
 - "missed_brands": tracked brands that the answer refers to but that are NOT in the mentioned list above,
   because the answer uses another spelling, an abbreviation or a former name. "quote" must be copied
   character for character from the answer. Empty list if there are none. Never guess.
@@ -63,8 +72,10 @@ Rules:
   or products of the same kind, which the person asking could choose instead. Use each one's common name,
   most prominent first, at most 15. Do NOT include their customers or portfolio companies, people, places,
   media, directories, data providers, tools or anything only cited as a source.
-- "objections": up to 3 concrete criticisms, drawbacks or reasons not to choose that brand that the answer
-  states (e.g. "expensive for small teams", "limited to pre-seed"). Empty list if the answer states none.
+- "objections": up to 3 points the answer makes against choosing that brand. kind "drawback" for a real
+  weakness ("expensive for small teams", "no EU data centre"); kind "missing_information" when the answer
+  says something is unknown, unclear, unpublished or could not be verified ("pricing not public",
+  "no customer references found"). Empty list if the answer states none.
 - "fact_checks": {facts}
 - {skip}"""
 
@@ -131,6 +142,9 @@ def parse_analysis(raw: Optional[str], mentioned: list[str], tracked: list[str],
     perception: dict[str, list[str]] = {}
     objections: dict[str, list[str]] = {}
     roles: dict[str, str] = {}
+    info_gaps: dict[str, list[str]] = {}
+    not_brand = sorted({lower_mentioned[str(n).strip().lower()] for n in (data.get("not_the_brand") or [])
+                        if str(n).strip().lower() in lower_mentioned})
     tracked_names = {t.lower(): t for t in tracked}
     missed = []
     for item in data.get("missed_brands") or []:
@@ -143,8 +157,8 @@ def parse_analysis(raw: Optional[str], mentioned: list[str], tracked: list[str],
         brand = lower_mentioned.get(str(key).strip().lower())
         if not brand or not isinstance(val, dict):
             continue
-        role = str(val.get("role", "")).strip().lower().replace(" ", "_")
-        if role in ("recommended", "mentioned", "advised_against"):
+        role = str(val.get("role", "")).strip().lower().replace(" ", "_").replace("-", "_")
+        if role in ROLES:
             roles[brand] = role
         label = str(val.get("sentiment", "")).strip().lower()
         if cfg.sentiment and label in VALID:
@@ -154,9 +168,21 @@ def parse_analysis(raw: Optional[str], mentioned: list[str], tracked: list[str],
             if phrases:
                 perception[brand] = phrases[:3]
         if getattr(cfg, "objections", True):
-            objs = [str(p).strip(" .")[:80] for p in (val.get("objections") or []) if str(p).strip()]
+            objs, gaps = [], []
+            for item in val.get("objections") or []:
+                text = str(item.get("text") if isinstance(item, dict) else item).strip(" .")[:80]
+                if not text or text == "None":
+                    continue
+                kind = str(item.get("kind", "")).lower() if isinstance(item, dict) else ""
+                (gaps if "missing" in kind else objs).append(text)
             if objs:
                 objections[brand] = objs[:3]
+            if gaps:
+                info_gaps[brand] = gaps[:3]
+
+    for b in not_brand:  # those mentions are dropped, so nothing is recorded for them
+        for d in (sentiment, perception, objections, info_gaps, roles):
+            d.pop(b, None)
 
     checks: list[dict[str, Any]] = []
     seen: set[int] = set()
@@ -178,5 +204,6 @@ def parse_analysis(raw: Optional[str], mentioned: list[str], tracked: list[str],
             n = re.sub(r"\s+", " ", str(name)).strip(" .,*\"'")
             if 1 < len(n) <= 60 and n.lower() not in tracked_lower and n not in discovered:
                 discovered.append(n)
-    return {"sentiment": sentiment, "perception": perception, "discovered": discovered[:15],
-            "objections": objections, "facts": checks, "roles": roles, "missed": missed[:10]}
+    return {"v": ANALYSIS_VERSION, "sentiment": sentiment, "perception": perception, "discovered": discovered[:15],
+            "objections": objections, "info_gaps": info_gaps, "facts": checks, "roles": roles,
+            "missed": missed[:10], "not_the_brand": not_brand}

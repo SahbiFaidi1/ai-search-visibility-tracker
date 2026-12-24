@@ -1,6 +1,7 @@
 """v3.3: query fan-out, shopping, social channels, prompt audit, page tracking, traffic, MCP, HTML/email."""
 import io
 import json
+import re
 import textwrap
 from types import SimpleNamespace as NS
 
@@ -12,9 +13,8 @@ from aivis.mcp_server import Server
 from aivis.metrics import compute_metrics, social_channel
 from aivis.promptaudit import audit_prompts
 from aivis.providers.base import clean_queries, product
-from aivis.providers.openai_provider import responses_queries
-from aivis.providers.serp_providers import parse_dataforseo, serpapi_products
-from aivis.reporting import html_report, markdown_report, send_email
+from aivis.providers.openrouter_provider import responses_queries
+from aivis.reporting import markdown_report
 from aivis.runner import run_tracking
 from aivis.store import Store
 
@@ -51,26 +51,6 @@ def test_query_and_product_helpers():
     assert p["title"] == "Acme Pro" and p["url"] is None and p["price"] == 9.5
     resp = NS(output=[NS(type="web_search_call", action=NS(query="a", queries=["b", "A"])), NS(type="message", content=[])])
     assert responses_queries(resp) == ["a", "b"]
-
-
-def test_serp_products_ads_and_fanout():
-    assert serpapi_products({"shopping_results": [{"title": "Acme Pro", "extracted_price": 21.49, "product_link": "https://g.co/p"}],
-                             "ai_overview": {"products": [{"title": "Globex One", "price": "$5", "rating": 4.5, "reviews": 10}]}}) == [
-        {"title": "Acme Pro", "price": 21.49, "currency": None, "url": "https://g.co/p", "merchant": None, "rating": None, "reviews": None},
-        {"title": "Globex One", "price": "$5", "currency": None, "url": None, "merchant": None, "rating": 4.5, "reviews": 10}]
-    payload = {"status_code": 20000, "tasks": [{"status_code": 20000, "cost": 0.004, "result": [{
-        "markdown": "Use Acme.", "fan_out_queries": ["best planning tools 2026", "acme reviews"],
-        "items": [
-            {"type": "chat_gpt_products", "items": [{"type": "chat_gpt_products_element", "title": "Acme Pro", "price": 34.95,
-                                                     "currency": "USD", "url": "https://acme.com/pro", "domain": "acme.com",
-                                                     "rating": {"value": 4.5, "votes_count": 10}}]},
-            {"type": "chat_gpt_ad", "title": "Try Globex", "url": "https://globex.com/", "advertiser": {"name": "Globex Inc"}}]}]}]}
-    text, _, meta = parse_dataforseo(payload)
-    u = meta["usage"]
-    assert text == "Use Acme." and u["queries"] == ["best planning tools 2026", "acme reviews"]
-    assert u["products"][0]["merchant"] == "acme.com" and u["products"][0]["reviews"] == 10
-    assert u["ads"] == [{"title": "Try Globex", "price": None, "currency": None, "url": "https://globex.com/",
-                         "merchant": "Globex Inc", "rating": None, "reviews": None}]
 
 
 # -- metrics -------------------------------------------------------------------------------------
@@ -257,7 +237,7 @@ def test_mcp_server(cfg, monkeypatch):
         run_tracking(cfg, log=lambda s: None)
     s = Server(cfg)
     init = _rpc(s, "initialize", {"protocolVersion": "2025-03-26"})["result"]
-    assert init["protocolVersion"] == "2025-03-26" and init["capabilities"] == {"tools": {}} and init["serverInfo"]["name"] == "aivis"
+    assert init["protocolVersion"] == "2025-03-26" and init["capabilities"] == {"tools": {}} and init["serverInfo"]["name"] == "ai-visibility"
     assert _rpc(s, "initialize", {"protocolVersion": "1999-01-01"})["result"]["protocolVersion"] == "2025-06-18"
     assert s.handle({"jsonrpc": "2.0", "method": "notifications/initialized"}) is None
     tools = _rpc(s, "tools/list")["result"]["tools"]
@@ -269,7 +249,7 @@ def test_mcp_server(cfg, monkeypatch):
     assert not err and o["brand"] == "Acme" and o["change_vs_previous_run"]["previous_run"]["id"] != o["run"]
     assert not _call(s, "get_overview", {"engine": "m", "topic": "Planning"})[0]
     for name in ("list_runs", "get_prompt_gaps", "get_sources", "get_actions", "get_perception", "get_search_queries",
-                 "get_segments", "list_engines", "audit_prompts"):
+                 "get_segments", "get_setup", "audit_prompts"):
         err, text = _call(s, name)
         assert not err, (name, text)
         json.loads(text)
@@ -304,15 +284,6 @@ def test_mcp_never_returns_keys(cfg, monkeypatch):
 
 
 # -- HTML and email ------------------------------------------------------------------------------
-def test_html_report_escapes_and_renders():
-    md = "# Report: <Acme>\n\nSome **bold** and `code`.\n\n| A | B |\n|---|---|\n| <script>x</script> | 2 |\n\n- one\n- two\n\n1. first\n"
-    h = html_report(md, "T <x>")
-    assert "<h1>Report: &lt;Acme&gt;</h1>" in h and "<strong>bold</strong>" in h and "<code>code</code>" in h
-    assert "&lt;script&gt;x&lt;/script&gt;" in h and "<script>" not in h
-    assert "<th>A</th>" in h and "<td>2</td>" in h and "<ul><li>one</li><li>two</li></ul>" in h and "<ol><li>first</li></ol>" in h
-    assert "<title>T &lt;x&gt;</title>" in h
-
-
 class FakeSMTP:
     def __init__(self):
         self.calls = []
@@ -327,43 +298,12 @@ class FakeSMTP:
         self.calls.append(("quit",))
 
 
-def test_send_email():
-    smtp = FakeSMTP()
-    send_email(["a@example.com", "b@example.com"], "Weekly\nreport", "# Hi\n\ntext", host="smtp.example.com",
-               user="bot@example.com", password="pw", smtp=smtp)
-    assert smtp.calls == [("login", "bot@example.com"), ("quit",)]
-    assert smtp.msg["To"] == "a@example.com, b@example.com" and smtp.msg["Subject"] == "Weekly report"
-    assert smtp.msg["From"] == "bot@example.com"
-    kinds = [p.get_content_type() for p in smtp.msg.iter_parts()]
-    assert kinds == ["text/plain", "text/html"]
-    for bad in (["nope"], ["a@example.com\nBcc: x@y.z"], []):
-        with pytest.raises(ValueError):
-            send_email(bad, "s", "b", host="h", user="u@x.y", smtp=FakeSMTP())
-    with pytest.raises(ValueError, match="SMTP_FROM"):
-        send_email(["a@example.com"], "s", "b", host="h", smtp=FakeSMTP())
-
-
-def test_cli_report_html_and_email_needs_settings(cfg, tmp_path, capsys, monkeypatch):
+def test_cli_report_to_file(cfg, tmp_path):
     from aivis.cli import main
     run_tracking(cfg, log=lambda s: None)
-    out = tmp_path / "report.html"
+    out = tmp_path / "report.md"
     main(["-c", str(cfg.source_path), "report", "-o", str(out)])
-    assert out.read_text().startswith("<!doctype html>") and "AI visibility report: Acme" in out.read_text()
-    monkeypatch.delenv("SMTP_HOST", raising=False)
-    monkeypatch.setattr("aivis.secrets._from_keychain", lambda name: None)
-    with pytest.raises(SystemExit) as e:
-        main(["-c", str(cfg.source_path), "report", "--email", "a@example.com"])
-    assert "SMTP_HOST" in str(e.value)
-
-
-def test_dashboard_serves_new_sections(cfg):
-    run_tracking(cfg, log=lambda s: None)
-    from aivis.dashboard.app import create_app
-    c = create_app(cfg.db_path, config_path=cfg.source_path).test_client()
-    d = c.get(f"/api/run/{Store(cfg.db_path).latest_run_id()}").get_json()
-    assert d["fanout"]["total"] > 0 and "channels" in d["social"] and "products" in d["shopping"]
-    page = c.get("/").get_data(as_text=True)
-    assert 'id="fanout-table"' in page and 'id="social-table"' in page and 'id="shopping-card"' in page
+    assert out.read_text().startswith("# AI visibility report: Acme")
 
 
 # -- v3.4: funnel, clustered interval, discovery and rescan ---------------------------------------
@@ -532,7 +472,7 @@ def test_budget_stops_run_and_resume_finishes_it(cfg, monkeypatch):
     rid = run_tracking(cfg, log=logs.append, max_cost=2.0, sentiment=False)
     store = Store(cfg.db_path)
     n = len(store.answers(rid))
-    assert 2 <= n <= 3 and store.get_run(rid)["status"] == "aborted"        # 2 budgeted + at most 1 in flight
+    assert 2 <= n <= 3 and store.get_run(rid)["status"] == "partial"        # 2 budgeted + at most 1 in flight
     assert any("Budget of $2.00 reached" in x for x in logs) and any(f"--resume {rid}" in x for x in logs)
     assert run_tracking(cfg, log=logs.append, resume=rid, sentiment=False) == rid
     answers = store.answers(rid)
@@ -565,3 +505,291 @@ def test_short_word_names_match_exactly():
     d = MentionDetector([Brand(name="Project A", aliases=["Project A Ventures"]), Brand(name="Cherry Ventures")])
     assert [m.brand for m in d.detect("for each project a fund backs, cherry ventures leads")] == ["Cherry Ventures"]
     assert [m.brand for m in d.detect("Talk to Project A and Project-A Ventures.")] == ["Project A"]
+
+
+def test_perplexity_gets_no_search_tool_and_analyst_cost_counts(monkeypatch):
+    from aivis.config import ProviderConfig, RunConfig
+    from aivis.providers.openrouter_provider import OpenRouterProvider
+    monkeypatch.setenv("OPENROUTER_API_KEY", "x")
+    sent = {}
+    p = OpenRouterProvider(ProviderConfig(id="or:sonar", type="openrouter", model="perplexity/sonar-pro"), RunConfig(country="DE"))
+    p.client = NS(responses=NS(create=lambda **kw: sent.update(kw) or NS(id="r", model="m", output_text="hi", output=[], usage=None)),
+                  chat=NS(completions=NS(create=lambda **kw: NS(choices=[NS(message=NS(content="{}"))], usage=NS(cost=0.012)))))
+    p.query("q")
+    assert "tools" not in sent and "extra_body" not in sent
+    assert p.complete("judge this") == "{}" and p.last_cost() == 0.012
+
+
+def test_budget_includes_analyst_and_cuts_prompts_evenly(cfg, monkeypatch):
+    from dataclasses import replace
+    from aivis.config import Prompt
+    from aivis.providers.mock import MockProvider
+    monkeypatch.setattr(MockProvider, "last_cost", lambda self: 0.5)
+    prompts = [Prompt(id=f"p{i:02d}", text=f"question number {i}") for i in range(20)]
+    big = replace(cfg, prompts=prompts, run=replace(cfg.run, concurrency=1, per_provider_concurrency=1))
+    rid = run_tracking(big, log=lambda s: None, max_cost=3.0, providers=[cfg.providers[0].id])
+    answers = Store(cfg.db_path).answers(rid)
+    assert len(answers) == 6                                                    # 6 x $0.50 analyst cost
+    assert all((a["analysis"] or {}).get("cost_usd") == 0.5 for a in answers)
+    assert [a["prompt_id"] for a in answers] != ["p00", "p01", "p02", "p03", "p04", "p05"]   # shuffled, not file order
+    assert compute_metrics(Store(cfg.db_path).get_run(rid), answers)["usage"]["analysis_cost_usd"] == 3.0
+
+
+def test_rescan_keeps_verified_name_variants(cfg):
+    from aivis.discover import rescan
+    store = Store(cfg.db_path)
+    rid = run_tracking(cfg, log=lambda s: None, sentiment=False)
+    a = next(x for x in store.answers(rid) if x["text"] and not x.get("error"))
+    text = "Try Acme first. Ask Globo too."                    # the name match alone finds only Acme
+    with store._conn() as c:
+        c.execute("UPDATE answers SET text=? WHERE id=?", (text, a["id"]))
+    store.update_answer(a["id"], {"mentions": [], "citations": a["citations"]},
+                        {**a["analysis"], "name_variants": [{"brand": "Globex", "quote": "Globo"}]})
+    rescan(store, rid, cfg)
+    again = next(x for x in store.answers(rid) if x["id"] == a["id"])
+    assert any(m["brand"] == "Globex" and m.get("via") == "analyst" for m in again["mentions"])
+
+
+# -- general-purpose accuracy ------------------------------------------------------------------------
+def test_analyst_tiers_false_mentions_and_info_gaps():
+    from aivis.config import AnalysisConfig
+    from aivis.judge import parse_analysis
+    raw = json.dumps({"brands": {"Acme": {"role": "Top pick", "sentiment": "positive",
+                                          "objections": [{"text": "pricing not public", "kind": "missing_information"},
+                                                         {"text": "no EU hosting", "kind": "drawback"}, "slow support"]},
+                                 "Apple": {"role": "mentioned", "sentiment": "neutral"}},
+                      "not_the_brand": ["apple", "Unknown"]})
+    out = parse_analysis(raw, ["Acme", "Apple"], ["Acme", "Apple"], AnalysisConfig())
+    assert out["v"] == 2 and out["roles"] == {"Acme": "top_pick"} and out["not_the_brand"] == ["Apple"]
+    assert out["info_gaps"] == {"Acme": ["pricing not public"]} and out["objections"] == {"Acme": ["no EU hosting", "slow support"]}
+    assert "Apple" not in out["sentiment"]
+
+
+def test_runner_drops_false_mentions_and_retries_rate_limits(cfg, monkeypatch):
+    from aivis.providers.mock import MockProvider
+    calls = {"n": 0}
+    real = MockProvider._complete
+
+    def flaky(self, prompt):
+        if '"other_brands"' in prompt:
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise RuntimeError("Error code: 429 - rate limit exceeded")
+            names = re.search(r"Tracked brands mentioned in the answer: (.+)", prompt).group(1).split(", ")
+            return json.dumps({"brands": {n: {"role": "recommended"} for n in names}, "not_the_brand": ["Globex"]})
+        return real(self, prompt)
+    monkeypatch.setattr(MockProvider, "_complete", flaky)
+    monkeypatch.setattr("aivis.runner.time.sleep", lambda s: None)
+    logs = []
+    rid = run_tracking(cfg, log=logs.append)
+    answers = Store(cfg.db_path).answers(rid)
+    assert any("retry analysis" in x for x in logs)
+    assert all(m["brand"] != "Globex" for a in answers for m in a["mentions"])
+    assert all(a["analysis"].get("roles") for a in answers if a["mentions"])
+
+
+def test_search_vs_memory_top_pick_and_small_segments():
+    run = {**RUN, "config": {**RUN["config"], "prompts": [{"id": "p001", "persona": "cto"}, {"id": "p002"}]}}
+    a1, a2, a3, a4 = _answer(1, ["Acme"]), _answer(2, ["Acme"], pid="p002"), _answer(3, ["Globex"]), _answer(4, ["Acme"], pid="p002")
+    a1["citations"] = [{"url": "https://x.com/a", "domain": "x.com", "owner": "other", "category": "editorial"}]
+    a3["citations"] = list(a1["citations"])
+    for a, role in ((a1, "top_pick"), (a2, "recommended"), (a3, None), (a4, "mentioned")):
+        a["analysis"] = {"v": 2, "roles": ({"Acme": role} if role else {"Globex": "recommended"})}
+    m = compute_metrics(run, [a1, a2, a3, a4])
+    you = m["overall"]["Acme"]
+    assert (you["visibility_search"], you["visibility_memory"]) == (50.0, 100.0)
+    assert (you["top_pick_rate"], you["recommendation_rate"]) == (25.0, 50.0)
+    assert m["segments"]["persona"][0]["low_sample"] is True
+    a1["analysis"]["v"] = a2["analysis"]["v"] = a4["analysis"]["v"] = a3["analysis"]["v"] = 1
+    assert compute_metrics(run, [a1, a2, a3, a4])["overall"]["Acme"]["top_pick_rate"] is None
+
+
+def test_new_actions_and_summary():
+    from aivis.recommend import recommendations
+    from aivis.reporting import summary_lines
+    m = {"target": "Acme", "leader": "Globex", "totals": {"eligible": 40, "prompts": 10},
+         "overall": {"Acme": {"answers": 40, "mentioned": 12, "visibility": 30.0, "visibility_search": 10.0,
+                              "visibility_memory": 60.0, "top_pick_rate": 2.0, "recommendation_rate": 25.0,
+                              "citation_share": 5.0},
+                     "Globex": {"visibility": 70.0, "top_pick_rate": 40.0, "citation_share": 5.0}},
+         "info_gaps": {"Acme": [{"gap": "pricing not public", "count": 4, "providers": ["a", "b"]}]},
+         "sources": [{"domain": "g2.com", "category": "review", "answers": 9, "providers": ["a"]}],
+         "ranking": ["Globex", "Acme"], "target_rank": 2}
+    titles = [a["title"] for a in recommendations(m)]
+    for t in ("Publish the facts engines say they cannot find", "Make live search find you",
+              "Become the first choice, not one of the list", "Check your profile on g2.com"):
+        assert t in titles
+    m["actions"] = recommendations(m)
+    text = "\n".join(summary_lines(m))
+    assert "**Acme ranks 2 of 2.**" in text and "Globex leads with 70.0%" in text and "What to do first" in text
+
+
+def test_like_for_like_comparison():
+    from aivis.reporting import comparable
+    full = ({f"p{i}|q{i}" for i in range(60)}, {"a", "b"})
+    assert comparable(full, ({f"p{i}|q{i}" for i in range(55)}, {"a", "b"}))
+    assert not comparable(full, ({"p1|q1", "p2|q2"}, {"a", "b"}))             # a smoke test
+    assert not comparable(full, ({f"p{i}|q{i}" for i in range(60)}, {"c"}))    # other engines
+
+
+def test_discovery_acronyms_and_domains(cfg):
+    from aivis.discover import is_acronym, matches_domain, candidates
+    assert is_acronym("HTGF", "High-Tech Gründerfonds") and is_acronym("AWS", "Amazon Web Services")
+    assert not is_acronym("Antler", "Atlantic Labs") and not is_acronym("IBB", "IBB Ventures")
+    assert matches_domain(["Index Ventures"], "indexventures.com") and not matches_domain(["Index Ventures"], "indexed.vc")
+    assert matches_domain(["Notion"], "notionhq.com") and matches_domain(["Monzo"], "monzo.co.uk")
+    store = Store(cfg.db_path)
+    rid = run_tracking(cfg, log=lambda s: None, sentiment=False)
+    for i, a in enumerate(store.answers(rid)):
+        store.update_answer(a["id"], {"mentions": a["mentions"], "citations": a["citations"] + [
+            {"url": "https://acme.io/x", "domain": "acme.io", "owner": "other"}]},
+            {"discovered": ["Initech Global Software", "IGS"] if i % 2 else ["Initech Global Software"]})
+    res = candidates(store, [rid], cfg, min_answers=1, min_share=0)
+    names = [c["name"] for c in res["candidates"]]
+    assert "Initech Global Software" in names and "IGS" not in names
+    assert res["missing_domains"]["Acme"][0][0] == "acme.io"
+
+
+def test_setup_drafts_a_config_from_a_website(tmp_path):
+    from pathlib import Path as P
+    from aivis.config import load_config
+    from aivis.onboard import setup
+    html = ("<html><head><title>Bloom Bikes | E-bikes in Lyon</title><meta name='description' content='Electric bikes'></head>"
+            "<body><h1>E-bikes for city commuters</h1><p>" + "Bloom Bikes sells and repairs electric bikes in Lyon since 2015. " * 12
+            + "</p></body></html>")
+    fetch = lambda url, ua, timeout=15: (200, {}, html, 5) if url.rstrip("/").endswith("bloombikes.fr") else (404, {}, "", 1)  # noqa: E731
+
+    class LLM:
+        def complete(self, prompt):
+            if 'Here is text from its website' in prompt:
+                return json.dumps({"name": "Bloom Bikes", "aliases": ["Bloom"], "description": "E-bike shop in Lyon.",
+                                   "category": "e-bike shop", "markets": ["FR", "BE"], "language": "fr",
+                                   "facts": ["Founded in 2015"], "competitors": [{"name": "Cyclable", "domain": "cyclable.com"}]})
+            return json.dumps({"prompts": [
+                {"text": "meilleur magasin de vélos électriques à Lyon", "category": "discovery", "breadth": "segment",
+                 "topic": "Shops", "market": "FR", "language": "fr", "intent": "transactional"},
+                {"text": "beste e-bike winkel in Brussel", "category": "discovery", "breadth": "segment", "topic": "Shops",
+                 "market": "be", "language": "nl"},
+                {"text": "Bloom Bikes avis", "category": "branded", "topic": "Brand"}],
+                "competitors": [{"name": "Velo Lyon", "domain": "velolyon.fr"}]})
+    example = P(__file__).resolve().parent.parent / "aivis" / "examples" / "config.example.yaml"
+    text, prof = setup("https://bloombikes.fr/", LLM(), example, n_prompts=3, fetch=fetch, log=lambda s: None)
+    out = tmp_path / "config.yaml"
+    out.write_text(text)
+    cfg = load_config(out)
+    assert cfg.brand.name == "Bloom Bikes" and cfg.brand.domains == ["bloombikes.fr"] and cfg.brand.facts == ["Founded in 2015"]
+    assert [c.name for c in cfg.competitors] == ["Cyclable", "Velo Lyon"]
+    assert cfg.run.country == "FR" and cfg.run.language == "fr"
+    assert [(p.market, p.language, p.country) for p in cfg.prompts[:2]] == [("FR", "fr", "FR"), ("BE", "nl", "BE")]
+    assert cfg.providers and cfg.analysis.provider     # engines and analysis kept from the example
+
+
+def test_prompt_market_reaches_the_engine_and_balanced_sample(cfg, monkeypatch):
+    from dataclasses import replace
+    from aivis.config import Prompt
+    from aivis.providers.mock import MockProvider
+    from aivis.runner import select_prompts
+    seen = []
+    real = MockProvider._query
+
+    def spy(self, prompt):
+        seen.append((self.country, self.language))
+        return real(self, prompt)
+    monkeypatch.setattr(MockProvider, "_query", spy)
+    multi = replace(cfg, prompts=[Prompt(id="a", text="best tools in france", market="FR", language="fr"),
+                                  Prompt(id="b", text="best tools anywhere")], run=replace(cfg.run, country="US", language="en"))
+    run_tracking(multi, log=lambda s: None, sentiment=False)
+    assert sorted(seen) == [("FR", "fr"), ("US", "en")]
+    ps = [Prompt(id=f"w{i}", text="w", breadth="wide") for i in range(5)] + \
+         [Prompt(id=f"n{i}", text="n", breadth="niche") for i in range(5)] + [Prompt(id="b", text="b", category="branded")]
+    assert [p.id for p in select_prompts(ps, 4)] == ["w0", "n0", "b", "w1"]
+
+
+# -- v4: the whole tracker from Claude (MCP) ---------------------------------------------------------
+def _wait(s, timeout=20):
+    import time as _t
+    end = _t.time() + timeout
+    while s.job and s.job.thread.is_alive() and _t.time() < end:
+        _t.sleep(0.05)
+    return json.loads(_call(s, "run_status")[1])
+
+
+def test_mcp_starts_without_config_and_sets_up_from_website(tmp_path, monkeypatch):
+    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
+    s = Server(config_path=tmp_path / "cfg" / "config.yaml")
+    setup = json.loads(_call(s, "get_setup")[1])
+    assert setup["key_set"] is False and "aivis keys set OPENROUTER_API_KEY" in setup["how_to_set"]
+    assert "setup_from_website" in setup["next_step"]
+    err, text = _call(s, "get_overview")
+    assert err and "setup_from_website" in text
+    assert _call(s, "setup_from_website", {"domain": "acme.com"})[1] == "Error: Missing argument(s): max_cost"
+    assert "up to about" in _call(s, "setup_from_website", {"domain": "acme.com", "max_cost": 0.05})[1]
+
+    class LLM:
+        def complete(self, prompt):
+            if "Here is text from its website" in prompt:
+                return json.dumps({"name": "Acme", "description": "Planning software for founders.", "category": "planning software",
+                                   "markets": ["US"], "language": "en", "facts": ["Founded in 2019"],
+                                   "competitors": [{"name": "Globex", "domain": "globex.com"}]})
+            return json.dumps({"prompts": [{"text": f"best planning tool for case {i}", "breadth": "niche", "topic": "Planning"}
+                                           for i in range(12)], "competitors": []})
+    html = "<html><title>Acme</title><body><p>" + "Acme makes planning software for founders. " * 20 + "</p></body></html>"
+    monkeypatch.setattr("aivis.onboard.http_fetch", lambda url, ua, timeout=15: (200, {}, html, 1) if url.endswith("acme.com") else (404, {}, "", 1))
+    monkeypatch.setattr("aivis.runner.build_analyst", lambda cfg, provs, log: LLM())
+    err, text = _call(s, "setup_from_website", {"domain": "acme.com", "max_cost": 1, "prompts": 12})
+    out = json.loads(text)
+    assert not err and out["brand"] == "Acme" and out["competitors"] == ["Globex"] and out["prompts"] == 12
+    assert (tmp_path / "cfg" / "config.yaml").exists()
+    assert "overwrite=true" in _call(s, "setup_from_website", {"domain": "acme.com", "max_cost": 1})[1]
+
+
+def test_mcp_config_edit_run_stop_discover_reanalyse(cfg, monkeypatch):
+    monkeypatch.setattr("aivis.runner.time.sleep", lambda s: None)
+    s = Server(config_path=cfg.source_path)
+    # editing the config is validated, and keys are refused
+    bad = cfg.source_path.read_text().replace("type: mock}", "type: mock, api_key: sk-123}", 1)
+    err, text = _call(s, "update_config", {"yaml": bad})
+    assert err and "Never put keys" in text and "api_key" not in cfg.source_path.read_text()
+    good = cfg.source_path.read_text().replace("competitors:", "competitors:\n  - {name: Initech, domains: [initech.com]}", 1)
+    assert json.loads(_call(s, "update_config", {"yaml": good})[1])["competitors"] == 2
+    assert cfg.source_path.with_suffix(".yaml.bak").exists()
+    # estimate is free; starting needs a budget
+    est = json.loads(_call(s, "estimate_run", {"preset": "quick"})[1])
+    assert est["engine_calls"] == 5 and est["engines"]
+    assert "max_cost" in _call(s, "start_run", {"preset": "quick"})[1]
+    err, text = _call(s, "start_run", {"max_cost": 5, "limit": 3})
+    started = json.loads(text)
+    assert not err and started["started"] and started["run"]
+    st = _wait(s)
+    assert st["status"] == "finished" and st["answers_stored"] == 3 and st["run"] == started["run"]
+    assert "get_overview" in st["next_step"]
+    o = json.loads(_call(s, "get_overview")[1])
+    assert o["summary"].startswith("**Acme ranks") and o["engines"][0]["id"] == "m"
+    # a stop request halts the run and keeps it as partial
+    real = __import__("aivis.providers.mock", fromlist=["MockProvider"]).MockProvider._query
+
+    def slow(self, prompt):
+        import time as _t
+        _t.sleep(0.2)
+        return real(self, prompt)
+    monkeypatch.setattr("aivis.providers.mock.MockProvider._query", slow)
+    json.loads(_call(s, "start_run", {"max_cost": 5, "repeats": 4})[1])
+    assert "already running" in _call(s, "start_run", {"max_cost": 5})[1]
+    assert json.loads(_call(s, "stop_run")[1])["stopped"] is True
+    st = _wait(s)
+    assert st["status"] == "finished" and Store(cfg.db_path).get_run(st["run"])["status"] == "partial"
+    # discovery and re-analysis
+    d = json.loads(_call(s, "discover_competitors", {"run": started["run"], "min_answers": 1})[1])
+    assert d["run"] == started["run"] and "candidates" in d
+    assert "max_cost" in _call(s, "reanalyse", {"run": started["run"]})[1]
+    json.loads(_call(s, "reanalyse", {"run": started["run"], "max_cost": 1, "scope": "all"})[1])
+    st = _wait(s)
+    assert st["kind"] == "reanalysis" and st["status"] == "finished" and st["progress"] == "3/3"
+
+
+def test_mcp_never_returns_the_key(cfg, monkeypatch):
+    monkeypatch.setenv("OPENROUTER_API_KEY", "sk-or-v1-secretsecretsecret")
+    s = Server(config_path=cfg.source_path)
+    monkeypatch.setattr("urllib.request.urlopen", lambda *a, **k: (_ for _ in ()).throw(OSError("offline sk-or-v1-secretsecretsecret")))
+    text = _call(s, "get_setup")[1]
+    assert "secretsecret" not in text and json.loads(text)["key_set"] is True

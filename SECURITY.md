@@ -11,13 +11,12 @@ Never include real API keys in a report, issue, log excerpt or pull request. If 
 - Keys are read from environment variables, `<NAME>_FILE` secret files, or the OS keychain (`aivis keys set`). Config files only name the variable and are rejected if they contain a key.
 - `.env` files created by aivis are owner-only (`0600`), and aivis warns when one is readable by others.
 - Keys are only sent to the provider they belong to. They are never written to the SQLite database, exports or logs, and provider error messages are redacted before they are stored or displayed.
-- The dashboard binds to `127.0.0.1` by default, checks the `Host` header, requires a CSRF token for every write, and requires an access token on any other address. The key API is write-only, and key editing is disabled unless the dashboard is bound to loopback.
+- The MCP server never returns the key: no tool exposes it, every tool result is scrubbed of it, and the key is set in a terminal (`aivis keys set`), never through the chat.
+- MCP tools that spend money require a dollar budget (`max_cost`) and refuse to start above their estimate. `audit_site` only fetches domains in your config, and `update_config` refuses a config that contains a key.
 
-## Your responsibilities when self-hosting
+## Your responsibilities
 
-- Put the dashboard behind HTTPS (a reverse proxy) before exposing it beyond your machine, and use `--read-only` for shared views.
-- Generate the dashboard token randomly (`openssl rand -hex 24`) and keep it in a secret store, not in shell history.
-- Set spending limits with your providers. A run can make hundreds of paid calls; `aivis run --dry-run` shows how many before you start.
+- Set a credit limit on your OpenRouter key. A run can make hundreds of paid calls; `estimate_run` (or `aivis run --dry-run`) shows how many and the expected cost before you start.
 - The database contains model answers about the brands you track. Treat `data/` as internal data.
 
 ## Supported versions

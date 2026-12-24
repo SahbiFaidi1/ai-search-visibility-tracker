@@ -1,20 +1,12 @@
-"""Provider registry. Add a new engine by subclassing Provider and registering it here."""
+"""Provider registry. Every engine runs through OpenRouter; `mock` is for tests and the demo."""
 from __future__ import annotations
 
 from ..config import ProviderConfig, RunConfig
 from .base import Provider, ProviderError
 
 REGISTRY: dict[str, str] = {
-    "openai": "aivis.providers.openai_provider:OpenAIProvider",
-    "anthropic": "aivis.providers.anthropic_provider:AnthropicProvider",
-    "gemini": "aivis.providers.gemini_provider:GeminiProvider",
-    "perplexity": "aivis.providers.perplexity_provider:PerplexityProvider",
-    "mistral": "aivis.providers.mistral_provider:MistralProvider",
     "openrouter": "aivis.providers.openrouter_provider:OpenRouterProvider",
-    "serpapi": "aivis.providers.serp_providers:SerpApiProvider",
-    "dataforseo": "aivis.providers.serp_providers:DataForSEOProvider",
-    "openai_compatible": "aivis.providers.openai_compatible:OpenAICompatibleProvider",
-    "mock": "aivis.providers.mock:MockProvider",
+    "mock": "aivis.providers.mock:MockProvider",   # offline, for tests and the demo
 }
 
 

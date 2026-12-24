@@ -7,7 +7,7 @@ Lookup order for a key named e.g. OPENROUTER_API_KEY:
                                                  Secret Service on Linux; needs `pip install keyring`)
 
 Keys are never written to config.yaml, the database, exports or logs. Values are never
-returned by the dashboard API or printed by the CLI.
+returned by the MCP server or printed by the CLI.
 """
 from __future__ import annotations
 

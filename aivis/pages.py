@@ -87,7 +87,7 @@ def _cited(store: Store, run_id: Optional[str], url: str) -> Optional[int]:
 
 def changes(store: Store, url: Optional[str] = None, only_changed: bool = True) -> list[dict[str, Any]]:
     """Diff of the two latest snapshots per URL, with the citation count in the two latest runs."""
-    runs = [r["id"] for r in store.list_runs() if r["status"] in ("done", "aborted")]
+    runs = [r["id"] for r in store.list_runs() if r["status"] in ("done", "partial", "aborted")]
     latest, before = (runs + [None, None])[:2]
     out = []
     for u in ([url] if url else store.snapshot_urls()):

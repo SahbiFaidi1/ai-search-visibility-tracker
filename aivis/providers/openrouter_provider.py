@@ -21,10 +21,61 @@ from __future__ import annotations
 
 from typing import Any
 
-from .base import Provider, getattr_path
-from .openai_provider import parse_responses_output, responses_usage
+from ..models import Citation
+from .base import Provider, clean_queries, getattr_path, make_citation
 
 OPENROUTER_URL = "https://openrouter.ai/api/v1"
+
+
+def parse_responses_output(resp: Any) -> tuple[str, list[Citation]]:
+    """Text + url_citation annotations from a Responses-API object (OpenAI and OpenRouter share it)."""
+    text = getattr_path(resp, "output_text", default="") or ""
+    parts: list[str] = []
+    citations: list[Citation] = []
+    for item in getattr_path(resp, "output", default=[]) or []:
+        if getattr_path(item, "type") != "message":
+            continue
+        for part in getattr_path(item, "content", default=[]) or []:
+            t = getattr_path(part, "text")
+            if t:
+                parts.append(t)
+            for ann in getattr_path(part, "annotations", default=[]) or []:
+                if getattr_path(ann, "type") != "url_citation":
+                    continue
+                kind = "retrieved" if getattr_path(ann, "uncited") else "cited"
+                c = make_citation(getattr_path(ann, "url"), getattr_path(ann, "title"), kind)
+                if c:
+                    citations.append(c)
+    return (text or "\n".join(parts)), citations
+
+
+def responses_queries(resp: Any) -> list[str]:
+    """Queries from web_search_call items (`action.query`, or `action.queries` for batched searches)."""
+    found: list[Any] = []
+    for item in getattr_path(resp, "output", default=[]) or []:
+        if getattr_path(item, "type") != "web_search_call":
+            continue
+        action = getattr_path(item, "action")
+        found.append(getattr_path(action, "query"))
+        found.extend(getattr_path(action, "queries", default=[]) or [])
+    return clean_queries(found)
+
+
+def responses_usage(resp: Any) -> dict[str, Any]:
+    u = getattr_path(resp, "usage")
+    if u is None:
+        return {"queries": responses_queries(resp)} if responses_queries(resp) else {}
+    searches = getattr_path(u, "server_tool_use_details", "web_search_requests")
+    if searches is None:
+        searches = sum(1 for it in (getattr_path(resp, "output", default=[]) or [])
+                       if getattr_path(it, "type") == "web_search_call") or None
+    return {
+        "input_tokens": getattr_path(u, "input_tokens"),
+        "output_tokens": getattr_path(u, "output_tokens"),
+        "searches": searches,
+        "cost_usd": getattr_path(u, "cost"),
+        "queries": responses_queries(resp),
+    }
 
 # Model author prefix -> the consumer product people know it as.
 ENGINE_LABELS = {
@@ -59,6 +110,8 @@ class OpenRouterProvider(Provider):
         is_google = self.model.split("/")[0] == "google"
         self.search_engine = str(cfg.options.get("search_engine") or ("native" if is_google else "auto"))
         self.max_results = cfg.options.get("max_results")
+        # Perplexity models always search and reject the web-search tool ("No endpoints found that support tool use").
+        self.native_search = self.model.startswith("perplexity/")
         # Optional limits; none by default, because a cap changes what the model would have answered.
         self.max_searches = int(cfg.options["max_searches"]) if cfg.options.get("max_searches") else None
         self.max_output_tokens = int(cfg.options["max_output_tokens"]) if cfg.options.get("max_output_tokens") else None
@@ -68,8 +121,8 @@ class OpenRouterProvider(Provider):
         params: dict[str, Any] = {"engine": self.search_engine}
         if self.max_results:
             params["max_results"] = int(self.max_results)
-        if self.run.country:
-            params["user_location"] = {"type": "approximate", "country": self.run.country}
+        if self.country:
+            params["user_location"] = {"type": "approximate", "country": self.country}
         if self.max_searches:
             params["max_uses"] = self.max_searches
         return {"type": "openrouter:web_search", "parameters": params}
@@ -80,16 +133,21 @@ class OpenRouterProvider(Provider):
             kwargs["max_output_tokens"] = self.max_output_tokens
         if self.reasoning_effort:
             kwargs["reasoning"] = {"effort": self.reasoning_effort}
-        if self.web_search and self.max_searches:
+        if self.web_search and self.max_searches and not self.native_search:
             kwargs["extra_body"] = {"max_tool_calls": self.max_searches}
         if self.run.system_prompt:
             kwargs["instructions"] = self.run.system_prompt
-        if self.web_search:
+        if self.web_search and not self.native_search:
             kwargs["tools"] = [self._tool()]
         resp = self.client.responses.create(**kwargs)
         text, citations = parse_responses_output(resp)
         return text, citations, {"id": getattr_path(resp, "id"), "model": getattr_path(resp, "model")}, responses_usage(resp)
 
     def _complete(self, prompt: str) -> str:
-        resp = self.client.chat.completions.create(model=self.model, messages=[{"role": "user", "content": prompt}])
+        # Without a cap OpenRouter reserves the model's full output limit (64k+ tokens) against the balance,
+        # so a low balance refuses even small calls. Analyses and drafts need a few thousand tokens.
+        cap = int(self.cfg.options.get("max_completion_tokens") or 8000)
+        resp = self.client.chat.completions.create(model=self.model, max_tokens=cap,
+                                                   messages=[{"role": "user", "content": prompt}])
+        self._note_cost(getattr_path(resp, "usage", "cost"))
         return resp.choices[0].message.content or ""

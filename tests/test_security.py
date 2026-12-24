@@ -1,4 +1,4 @@
-"""Key handling and dashboard hardening."""
+"""Key handling."""
 import os
 import re
 import stat
@@ -138,64 +138,6 @@ def test_only_web_links_are_kept():
 
 def _csrf(client):
     return re.search(r'name="csrf-token" content="([^"]+)"', client.get("/").get_data(as_text=True)).group(1)
-
-
-def test_dashboard_local_guards(cfg_path, no_keyring, monkeypatch):
-    from aivis.dashboard.app import create_app
-    cfg = load_config(cfg_path)
-    c = create_app(cfg.db_path, config_path=cfg_path).test_client()
-    r = c.get("/")
-    assert r.headers["X-Frame-Options"] == "DENY" and "default-src 'self'" in r.headers["Content-Security-Policy"]
-    # DNS rebinding: unexpected Host header
-    assert c.get("/api/runs", headers={"Host": "evil.example"}).status_code == 403
-    token = _csrf(c)
-    # CSRF + cross-origin
-    assert c.post("/api/keys", json={"name": "OPENROUTER_API_KEY", "value": "x" * 20}).status_code == 403
-    assert c.post("/api/keys", json={"name": "OPENROUTER_API_KEY", "value": "x" * 20},
-                  headers={"X-CSRF-Token": token, "Origin": "http://evil.example"}).status_code == 403
-    # write-only keys
-    r = c.post("/api/keys", json={"name": "OPENROUTER_API_KEY", "value": "sk-or-v1-abcdefghijklmnop"},
-               headers={"X-CSRF-Token": token})
-    assert r.status_code == 200 and r.get_json() == {"saved": "OPENROUTER_API_KEY", "store": "dotenv"}
-    listing = c.get("/api/keys").get_data(as_text=True)
-    assert "abcdefghijklmnop" not in listing and '"source":".env"' in listing.replace(" ", "")
-    assert c.post("/api/keys", json={"name": "PATH", "value": "x"}, headers={"X-CSRF-Token": token}).status_code == 400
-    assert c.delete("/api/keys/OPENROUTER_API_KEY", headers={"X-CSRF-Token": token}).get_json()["from"] == [".env"]
-    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
-
-
-def test_dashboard_token_mode_and_read_only(cfg_path, no_keyring):
-    from aivis.dashboard.app import create_app
-    cfg = load_config(cfg_path)
-    tok = "t" * 24
-    c = create_app(cfg.db_path, config_path=cfg_path, token=tok, bind_host="0.0.0.0", read_only=True).test_client()
-    assert c.get("/api/runs").status_code == 401
-    assert c.get("/").status_code == 302
-    assert c.post("/login", data={"token": "wrong"}).status_code == 200
-    assert c.get("/api/runs").status_code == 401
-    c.post("/login", data={"token": tok})
-    assert c.get("/api/runs").status_code == 200
-    s = c.get("/api/settings").get_json()
-    assert s == {"read_only": True, "can_run": False, "can_edit_keys": False, "keychain": False, "auth": True}
-    token = _csrf(c)
-    assert c.post("/api/job", json={}, headers={"X-CSRF-Token": token}).status_code == 403
-    assert c.post("/api/keys", json={"name": "OPENROUTER_API_KEY", "value": "x" * 20},
-                  headers={"X-CSRF-Token": token}).status_code == 403
-    # bearer token for scripts, any Host when a token is set
-    b = create_app(cfg.db_path, config_path=cfg_path, token=tok, bind_host="0.0.0.0").test_client()
-    assert b.get("/api/runs", headers={"Authorization": f"Bearer {tok}", "Host": "aivis.internal"}).status_code == 200
-    assert b.get("/api/runs", headers={"Authorization": "Bearer nope"}).status_code == 401
-    # keys cannot be edited when not bound to loopback, even with a token
-    assert b.get("/api/settings", headers={"Authorization": f"Bearer {tok}"}).get_json()["can_edit_keys"] is False
-
-
-def test_cli_refuses_public_bind_without_token(cfg_path, monkeypatch):
-    from aivis.cli import main
-    monkeypatch.delenv("AIVIS_DASHBOARD_TOKEN", raising=False)
-    with pytest.raises(SystemExit, match="Refusing"):
-        main(["-c", str(cfg_path), "dashboard", "--host", "0.0.0.0"])
-    with pytest.raises(SystemExit, match="at least 16"):
-        main(["-c", str(cfg_path), "dashboard", "--host", "0.0.0.0", "--token", "short"])
 
 
 def test_packaged_examples_match_repo_root():

@@ -2,6 +2,7 @@
 web search when the engine supports it) and, if it can act as the analyst, `_complete`."""
 from __future__ import annotations
 
+import threading
 import time
 from abc import ABC, abstractmethod
 from typing import Any, Optional
@@ -46,10 +47,15 @@ class Provider(ABC):
                 f"Set {cfg.key_env_name or 'api_key_env'} in .env")
 
     # -- public API ---------------------------------------------------------
-    def query(self, prompt: str) -> Answer:
-        """Ask the engine like a user would. Returns text + citations + usage."""
+    def query(self, prompt: str, *, country: Optional[str] = None, language: Optional[str] = None) -> Answer:
+        """Ask the engine like a user would. Returns text + citations + usage. `country` and `language`
+        override run.country / run.language for this call (a prompt that targets another market)."""
         started = time.perf_counter()
-        text, citations, raw, usage = self._query(prompt)
+        Provider._where.value = (country or None, language or None)
+        try:
+            text, citations, raw, usage = self._query(prompt)
+        finally:
+            Provider._where.value = (None, None)
         latency = int((time.perf_counter() - started) * 1000)
         return Answer(provider_id=self.cfg.id, model=self.model, prompt_id="", prompt_text=prompt,
                       category="", repeat_index=0, text=text or "", citations=citations,
@@ -59,7 +65,31 @@ class Provider(ABC):
         """Plain completion without web search (used by the analyst and prompt suggestions)."""
         if not self.can_judge:
             raise ProviderError(f"Provider '{self.cfg.id}' ({self.cfg.type}) cannot be used for plain completions")
+        self._note_cost(None)
         return self._complete(prompt)
+
+    # Market of the current query() in this thread (queries for several markets run in parallel).
+    _where = threading.local()
+
+    @property
+    def country(self) -> Optional[str]:
+        return (getattr(Provider._where, "value", None) or (None, None))[0] or self.run.country
+
+    @property
+    def language(self) -> str:
+        return (getattr(Provider._where, "value", None) or (None, None))[1] or self.run.language
+
+    # Cost of the last complete() call in this thread, when the provider reports it (the analyst runs in many threads).
+    _cost_local = threading.local()
+
+    def _note_cost(self, value: Any) -> None:
+        try:
+            Provider._cost_local.value = float(value) if value is not None else None
+        except (TypeError, ValueError):
+            Provider._cost_local.value = None
+
+    def last_cost(self) -> Optional[float]:
+        return getattr(Provider._cost_local, "value", None)
 
     def ping(self) -> str:
         """Minimal live call used by `aivis check`. Returns a short status string."""

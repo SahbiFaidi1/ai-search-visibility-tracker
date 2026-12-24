@@ -124,6 +124,20 @@ def social_channel(url: str) -> Optional[tuple[str, str]]:
     return None
 
 
+def grounded(a: dict[str, Any]) -> bool:
+    """The answer used live web search (it cites sources or reports searches), as opposed to answering from
+    what the model learned in training. The two have different fixes: content and sources vs. long-term
+    brand presence."""
+    return bool(a["citations"]) or bool((a.get("usage") or {}).get("searches"))
+
+
+SEGMENT_MIN = 12  # fewer answers than this in a segment: shown, but marked as too few to rely on
+
+
+def _role(a: dict[str, Any], brand: str) -> Optional[str]:
+    return (a["analysis"].get("roles") or {}).get(brand)
+
+
 def _mentioned(a: dict[str, Any], brand: str) -> Optional[dict[str, Any]]:
     return next((m for m in a["mentions"] if m["brand"] == brand), None)
 
@@ -142,6 +156,9 @@ def _brand_stats(brand: str, answers: list[dict[str, Any]], total_citations: int
     for a, _ in hits:
         by_prompt[a["prompt_id"]][0] += 1
     ci, eff = clustered_interval(by_prompt)
+    labelled = any(brand in (a["analysis"].get("roles") or {}) for a in answers)
+    tiered = labelled and any((a["analysis"].get("v") or 1) >= 2 for a in answers)
+    searched = [a for a in answers if grounded(a)]
     return {
         "answers": n,
         "mentioned": len(hits),
@@ -153,11 +170,17 @@ def _brand_stats(brand: str, answers: list[dict[str, Any]], total_citations: int
         "low_sample": n < LOW_SAMPLE or 1 < len(by_prompt) < LOW_SAMPLE,
         "avg_position": round(mean(positions), 2) if positions else None,
         "first_rate": _pct(sum(1 for p in positions if p == 1), n),
-        # share of answers that put the brand forward as an option (needs the analyst; None without it)
-        "recommended": sum(1 for a, _ in hits if (a["analysis"].get("roles") or {}).get(brand) == "recommended"),
-        "recommendation_rate": (_pct(sum(1 for a, _ in hits if (a["analysis"].get("roles") or {}).get(brand) == "recommended"), n)
-                                if any(a["analysis"].get("roles") for a in answers) else None),
-        "advised_against": sum(1 for a, _ in hits if (a["analysis"].get("roles") or {}).get(brand) == "advised_against"),
+        # share of answers that put the brand forward as an option / single it out as a favourite (needs the
+        # analyst). None when the analyst never labelled this brand, e.g. it was added to the config after the run.
+        "recommended": sum(1 for a, _ in hits if _role(a, brand) in ("top_pick", "recommended")),
+        "recommendation_rate": (_pct(sum(1 for a, _ in hits if _role(a, brand) in ("top_pick", "recommended")), n)
+                                if labelled else None),
+        "top_picks": sum(1 for a, _ in hits if _role(a, brand) == "top_pick"),
+        "top_pick_rate": _pct(sum(1 for a, _ in hits if _role(a, brand) == "top_pick"), n) if tiered else None,
+        "advised_against": sum(1 for a, _ in hits if _role(a, brand) == "advised_against"),
+        # from live search vs. from the model's training data
+        "visibility_search": _pct(sum(1 for a, _ in hits if grounded(a)), len(searched)) if searched else None,
+        "visibility_memory": _pct(sum(1 for a, _ in hits if not grounded(a)), n - len(searched)) if n > len(searched) else None,
         "sentiment": sentiment_score(labels),
         "sentiment_counts": {k: labels.count(k) for k in ("positive", "neutral", "negative")},
         "own_citations": own_cites,
@@ -265,6 +288,8 @@ def compute_metrics(run: dict[str, Any], answers: list[dict[str, Any]], *,
             "avg_latency_ms": int(mean(lat)) if lat else None,
             "target_rank": (rk.index(target) + 1) if target in rk else None,
             "target_visibility": table.get(target, {}).get("visibility"),
+            "grounded_pct": _pct(sum(1 for a in p_all if not a.get("error") and grounded(a)),
+                                 sum(1 for a in p_all if not a.get("error"))),
             "input_tokens": _sum(a["usage"].get("input_tokens") for a in p_all),
             "output_tokens": _sum(a["usage"].get("output_tokens") for a in p_all),
             "searches": _sum(a["usage"].get("searches") for a in p_all),
@@ -328,6 +353,11 @@ def compute_metrics(run: dict[str, Any], answers: list[dict[str, Any]], *,
                                 "competitors": row["competitors"][:5],
                                 "score": len(missing) * max(1, len(row["competitors"]))})
     prompt_gaps.sort(key=lambda g: (-g["score"], g["visibility"] or 0))
+    # why the gap: the sources the answers without you relied on
+    for g in prompt_gaps:
+        doms = Counter(c["domain"] for a in eligible if a["prompt_id"] == g["prompt_id"] and not _mentioned(a, target)
+                       for c in {c["domain"]: c for c in a["citations"]}.values())
+        g["sources"] = [d for d, _ in doms.most_common(4)]
 
     # -- sources -----------------------------------------------------------------------------
     src: dict[str, dict[str, Any]] = {}
@@ -526,6 +556,19 @@ def compute_metrics(run: dict[str, Any], answers: list[dict[str, Any]], *,
                           "domains": [d for d, _ in o["domains"].most_common(3)]}
                          for o in sorted(oc.values(), key=lambda o: -o["count"])[:12]]
 
+    # -- information gaps: what answers say they could not find or verify about each brand -------
+    info_gaps: dict[str, list[dict[str, Any]]] = {}
+    for b in brand_names:
+        ic: dict[str, dict[str, Any]] = {}
+        for a in eligible:
+            for text in (a["analysis"].get("info_gaps") or {}).get(b, []):
+                o = ic.setdefault(text.strip().lower(), {"gap": text.strip(), "count": 0, "providers": set(), "answer_ids": []})
+                o["count"] += 1
+                o["providers"].add(a["provider_id"])
+                o["answer_ids"].append(a["id"])
+        info_gaps[b] = [{**o, "providers": sorted(o["providers"]), "answer_ids": o["answer_ids"][:5]}
+                        for o in sorted(ic.values(), key=lambda o: -o["count"])[:15]]
+
     # -- fact checks: answers measured against the configured brand's facts --------------------
     fact_rows: dict[str, dict[str, Any]] = {f: {"fact": f, "supported": 0, "contradicted": 0, "claims": [],
                                                 "providers": set(), "domains": Counter()}
@@ -568,21 +611,26 @@ def compute_metrics(run: dict[str, Any], answers: list[dict[str, Any]], *,
             rows.append({"name": name, "answers": len(g), "prompts": len({a["prompt_id"] for a in g}),
                          "visibility": t.get("visibility"), "visibility_ci": t.get("visibility_ci"),
                          "share_of_voice": t.get("share_of_voice"), "sentiment": t.get("sentiment"),
-                         "target_rank": rk.index(target) + 1 if target in rk else None, "leader": rk[0] if rk else None})
+                         "target_rank": rk.index(target) + 1 if target in rk else None, "leader": rk[0] if rk else None,
+                         "low_sample": len(g) < SEGMENT_MIN})
         if rows:
             segments["tag" if dim == "tags" else dim] = rows
 
     # -- funnel: the same weight for each breadth level, however many prompts each one has --------
     levels = segments.get("breadth") or []
     vis = [r["visibility"] for r in levels if r["visibility"] is not None]
-    funnel = {"levels": levels, "balanced_visibility": round(mean(vis), 1) if len(vis) >= 2 else None}
+    funnel = {"levels": levels, "balanced_visibility": round(mean(vis), 1) if len(vis) >= 2 else None,
+              "low_sample": any(r["low_sample"] for r in levels)}
 
     usage = {
         "input_tokens": _sum(p["input_tokens"] for p in providers_out),
         "output_tokens": _sum(p["output_tokens"] for p in providers_out),
         "searches": _sum(p["searches"] for p in providers_out),
         "cost_usd": _sum(p["cost_usd"] for p in providers_out),
+        "analysis_cost_usd": _sum((a.get("analysis") or {}).get("cost_usd") for a in answers),
     }
+    if usage["analysis_cost_usd"] is not None:
+        usage["cost_usd"] = round((usage["cost_usd"] or 0) + usage["analysis_cost_usd"], 4)
 
     target_rank = ranking.index(target) + 1 if target in ranking else None
     result = {
@@ -613,6 +661,7 @@ def compute_metrics(run: dict[str, Any], answers: list[dict[str, Any]], *,
         "discovered": discovered[:40],
         "perception": perception,
         "objections": objections,
+        "info_gaps": info_gaps,
         "facts": facts,
         "segments": segments,
         "funnel": funnel,
@@ -625,6 +674,7 @@ def compute_metrics(run: dict[str, Any], answers: list[dict[str, Any]], *,
             "ok": len(ok),
             "errors": len(answers) - len(ok),
             "eligible": len(eligible),
+            "grounded_pct": _pct(sum(1 for a in eligible if grounded(a)), len(eligible)),
             "branded_excluded": len(shown) - len(eligible),
             "no_overview": len(ok) - len(shown),
             "citations": total_cites,

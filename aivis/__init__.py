@@ -6,14 +6,14 @@ Library use::
 
     cfg = aivis.load_config("config.yaml")                 # or aivis.config_from_dict({...})
     run_id = aivis.run(cfg, providers=["or"], limit=3)     # keys come from env / *_FILE / keychain
-    report = aivis.report(cfg, run_id)                     # same dict the dashboard uses
+    report = aivis.report(cfg, run_id)                     # same dict the MCP tools use
     print(report["ranking"][0])
 """
 from __future__ import annotations
 
 from typing import Any, Optional
 
-__version__ = "3.4.0"
+__version__ = "4.0.0"
 
 __all__ = ["load_config", "config_from_dict", "run", "report", "__version__"]
 

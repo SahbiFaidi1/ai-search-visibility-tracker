@@ -23,13 +23,16 @@ jobs:
           cache: pip
       - run: pip install -e ".[dev]"
       - run: pytest -q
-      - name: demo smoke test (no keys needed)
+      - name: smoke test with the offline mock engine and the MCP server (no keys needed)
         run: |
           cd "$(mktemp -d)"
           aivis init
-          aivis demo
-          AIVIS_DB=data/demo.db aivis show --json > report.json
+          python -c "import yaml; c = yaml.safe_load(open('config.yaml')); c['providers'] = [{'id': 'mock', 'type': 'mock'}]; yaml.safe_dump(c, open('config.yaml', 'w'))"
+          aivis run --no-analysis
+          aivis show --json > report.json
           python -c "import json; r = json.load(open('report.json')); assert r['ranking'] and r['actions']"
+          echo '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' | aivis mcp > tools.json
+          python -c "import json; assert len(json.load(open('tools.json'))['result']['tools']) == 25"
 
   docker:
     runs-on: ubuntu-latest

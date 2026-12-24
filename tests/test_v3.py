@@ -1,7 +1,6 @@
-"""v3: many-model config, new engines' parsers, analyst, gaps, actions, dashboard filters."""
+"""v3: many-model config, response parsing, analyst, gaps, actions."""
 import sqlite3
 import textwrap
-import time
 from types import SimpleNamespace as NS
 
 import pytest
@@ -11,9 +10,8 @@ from aivis.config import AnalysisConfig, ProviderConfig, RunConfig, load_config
 from aivis.judge import parse_analysis
 from aivis.metrics import compute_metrics
 from aivis.models import Answer, Brand, Citation
-from aivis.providers.openai_provider import parse_responses_output, responses_usage
+from aivis.providers.openrouter_provider import parse_responses_output, responses_usage
 from aivis.providers.openrouter_provider import OpenRouterProvider, label_for_model
-from aivis.providers.serp_providers import parse_dataforseo, parse_serpapi_ai, NO_OVERVIEW, SerpApiProvider
 from aivis.runner import plan, run_tracking
 from aivis.store import Store
 
@@ -132,46 +130,6 @@ def test_openrouter_parsing_and_request(monkeypatch):
     assert label_for_model("x-ai/grok-4.7") == "Grok (grok-4.7)"
 
 
-def test_serpapi_parsing(monkeypatch):
-    ai_mode = {"text_blocks": [{"type": "paragraph", "snippet": "Top funds:"},
-                               {"type": "list", "list": [{"title": "Acme", "snippet": "pre-seed"}, {"snippet": "Globex"}]}],
-               "references": [{"title": "Rank", "link": "https://sifted.eu/r", "source": "Sifted", "index": 0}]}
-    text, cites = parse_serpapi_ai(ai_mode)
-    assert "**Acme** pre-seed" in text and "- Globex" in text and cites[0].domain == "sifted.eu"
-    text, _ = parse_serpapi_ai({**ai_mode, "reconstructed_markdown": "# md"})
-    assert text == "# md"
-
-    monkeypatch.setenv("SERPAPI_API_KEY", "x")
-    p = SerpApiProvider(ProviderConfig(id="aio", type="serpapi", options={"engine": "google_ai_overview"}), RunConfig())
-    calls = []
-
-    def fake_get(params):
-        calls.append(params["engine"])
-        if params["engine"] == "google":
-            return {"ai_overview": {"page_token": "tok"}}
-        return {"text_blocks": [{"type": "paragraph", "snippet": "Acme leads"}], "references": [{"link": "https://x.de/a"}]}
-    p._get = fake_get
-    a = p.query("q")
-    assert calls == ["google", "google_ai_overview"] and a.text == "Acme leads" and a.citations[0].domain == "x.de"
-    p._get = lambda params: {"organic_results": []}
-    assert p.query("q").text == NO_OVERVIEW
-
-
-def test_dataforseo_parsing():
-    chatgpt = {"status_code": 20000, "tasks": [{"status_code": 20000, "cost": 0.004, "result": [{
-        "model": "gpt-x", "markdown": "Acme is great",
-        "sources": [{"url": "https://en.wikipedia.org/wiki/Acme", "domain": "en.wikipedia.org", "title": "Acme"}],
-        "search_results": [{"url": "https://reddit.com/r/x", "domain": "reddit.com"}], "items": []}]}]}
-    text, cites, raw = parse_dataforseo(chatgpt)
-    assert text == "Acme is great" and [c.kind for c in cites] == ["cited", "retrieved"] and raw["usage"]["cost_usd"] == 0.004
-    ai_mode = {"status_code": 20000, "tasks": [{"status_code": 20000, "result": [{"items": [{"type": "ai_overview", "markdown": "Globex",
-               "items": [{"type": "ai_overview_element", "references": [{"url": "https://cnet.com/a", "domain": "www.cnet.com", "source": "CNET"}]}]}]}]}]}
-    text, cites, _ = parse_dataforseo(ai_mode)
-    assert text == "Globex" and cites[0].domain == "cnet.com"
-    with pytest.raises(RuntimeError):
-        parse_dataforseo({"status_code": 40100, "status_message": "auth"})
-
-
 def test_full_run_with_analyst_gaps_and_actions(cfg):
     logs = []
     run_id = run_tracking(cfg, providers=["m"], log=logs.append)
@@ -211,28 +169,6 @@ def test_store_migrates_v2_database(tmp_path):
             VALUES ('r1','p','P','q','t','discovery','x','[]','[]','{}','2026-01-01');""")
     a = Store(db).answers("r1")[0]
     assert a["analysis"] == {} and a["usage"] == {} and a["topic"] == "General"
-
-
-def test_dashboard_filters_and_run_now(cfg):
-    from aivis.dashboard.app import create_app
-
-    run_tracking(cfg, providers=["m"], log=lambda s: None, sentiment=False)
-    client = create_app(cfg.db_path, config_path=cfg.source_path).test_client()
-    d = client.get("/api/run/latest?providers=m:alpha&topics=Funding&target=Globex").get_json()
-    assert d["target"] == "Globex" and d["totals"]["answers"] == 1
-    assert {"actions", "prompt_gaps", "source_gaps", "discovered", "by_topic", "usage"} <= set(d)
-    assert client.get("/api/job").get_json()["can_run"] is True
-    import re
-    csrf = re.search(r'name="csrf-token" content="([^"]+)"', client.get("/").get_data(as_text=True)).group(1)
-    assert client.post("/api/job", json={"providers": ["m:beta"]}).status_code == 403  # no CSRF token
-    r = client.post("/api/job", json={"providers": ["m:beta"], "limit": 1}, headers={"X-CSRF-Token": csrf})
-    assert r.get_json() == {"started": True}
-    for _ in range(100):
-        j = client.get("/api/job").get_json()
-        if not j["running"]:
-            break
-        time.sleep(0.05)
-    assert j["error"] is None and j["run_id"] and j["done"] == 1
 
 
 def test_suggest_with_mock(cfg, tmp_path):

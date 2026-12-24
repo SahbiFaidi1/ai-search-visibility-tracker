@@ -22,7 +22,11 @@ from .store import Store
 
 # Words that vary between spellings of the same organisation.
 _GENERIC = {"ventures", "venture", "capital", "vc", "partners", "fund", "funds", "group", "inc", "gmbh", "ltd",
-            "llc", "ag", "se", "co", "company", "the", "management", "investments", "labs", "technologies", "software"}
+            "llc", "ag", "se", "co", "company", "the", "management", "investments", "labs", "technologies", "software",
+            "corp", "corporation", "plc", "holding", "holdings", "limited", "sa", "sas", "bv", "nv", "ab", "oy", "srl",
+            "pty", "kg", "ug", "hq", "app", "official"}
+# Suffixes brands put on their domain name: kimaventures.com, notionhq.com, cherry.vc
+_DOMAIN_SUFFIX = ("", "hq", "app", "inc", "group", "capital", "ventures", "vc", "labs", "partners", "co", "io", "ai", "official")
 
 
 def core(name: str) -> str:
@@ -32,17 +36,61 @@ def core(name: str) -> str:
     return "".join(kept)
 
 
-def _guess_domain(key: str, domains: Counter) -> Optional[str]:
-    """A cited domain whose name matches the brand, e.g. cherry.vc for "Cherry Ventures"."""
-    if len(key) < 4:
-        return None
-    best = None
-    for dom, n in domains.most_common():
-        label = re.sub(r"[^a-z0-9]", "", dom.split(".")[0] if dom.count(".") == 1 else dom.rsplit(".", 2)[-2])
-        if label and (label == key or (len(label) >= 5 and (label.startswith(key) or key.startswith(label)))):
-            best = dom
-            break
-    return best
+def compact(name: str) -> str:
+    """All letters and digits of the name: "Kima Ventures" -> "kimaventures"."""
+    return "".join(re.findall(r"[a-z0-9]+", name.lower()))
+
+
+def domain_label(domain: str) -> str:
+    """The registrable name of a domain: app.dealroom.co -> dealroom, cherry.vc -> cherry, foo.co.uk -> foo."""
+    parts = domain.lower().split(".")
+    if len(parts) >= 3 and len(parts[-1]) == 2 and parts[-2] in ("co", "com", "org", "net", "ac", "gov"):
+        parts = parts[:-1]
+    return re.sub(r"[^a-z0-9]", "", parts[-2] if len(parts) >= 2 else parts[0])
+
+
+def matches_domain(names: list[str], domain: str) -> bool:
+    """True when the domain's name is the brand's name, possibly with a usual suffix (kimaventures.com,
+    notionhq.com). A domain that only starts with the name (indexed.vc for "Index") does not count."""
+    label = domain_label(domain)
+    if len(label) < 3:
+        return False
+    keys = {k for n in names for k in (core(n), compact(n)) if len(k) >= 3}
+    return any(label == k + suf for k in keys for suf in _DOMAIN_SUFFIX)
+
+
+def _guess_domain(names: list[str], domains: Counter) -> Optional[str]:
+    """The most cited domain whose name matches the brand, e.g. cherry.vc for "Cherry Ventures"."""
+    return next((d for d, _ in domains.most_common() if matches_domain(names, d)), None)
+
+
+def is_acronym(short: str, full: str) -> bool:
+    """"HTGF" for "High-Tech Gründerfonds", "IBM" for "International Business Machines": `short` is written in
+    capitals, its letters appear in order in `full`, each word of `full` starts with one of them, and the first
+    letters match. Tried with and without generic words ("Software", "Group")."""
+    if short.strip() != short.strip().upper() or " " in short.strip():  # an acronym is written in capitals
+        return False
+    s = re.sub(r"[^a-z0-9]", "", short.lower())
+    if not 3 <= len(s) <= 6:
+        return False
+    every = re.findall(r"[^\W_]+", full.lower())
+    variants = [every, [w for w in every if w not in _GENERIC]]
+    return any(len(words) >= 2 and len(s) >= len(words) and _covers(s, words) for words in variants)
+
+
+def _covers(s: str, words: list[str]) -> bool:
+    i = 0
+    for n, w in enumerate(words):
+        if i >= len(s) or s[i] != w[0]:
+            return False
+        i, j = i + 1, 1
+        left = len(words) - n - 1          # later words each still need their own first letter
+        while i < len(s) and len(s) - i > left:
+            k = w.find(s[i], j)
+            if k < 0:
+                break
+            i, j = i + 1, k + 1
+    return i == len(s)
 
 
 def candidates(store: Store, run_ids: list[str], cfg: Config, *, min_answers: int = 2, min_share: float = 3.0,
@@ -54,12 +102,14 @@ def candidates(store: Store, run_ids: list[str], cfg: Config, *, min_answers: in
     tracked = {core(n) for b in cfg.brands for n in b.all_names}
     groups: dict[str, dict[str, Any]] = {}
     total = 0
+    cited: Counter = Counter()
     for rid in run_ids:
         for a in store.answers(rid):
             if a.get("error") or a["category"] == "branded" or not a["analysis"]:
                 continue
             total += 1
             doms = {c["domain"] for c in a["citations"]}
+            cited.update(doms)
             seen: set[str] = set()
             for name in a["analysis"].get("discovered") or []:
                 key = core(name)
@@ -73,22 +123,49 @@ def candidates(store: Store, run_ids: list[str], cfg: Config, *, min_answers: in
                 g["providers"].add(a["provider_id"])
                 g["prompts"].add(a["prompt_id"])
                 g["domains"].update(doms)
+    # An abbreviation of another candidate is the same organisation (HTGF / High-Tech Gründerfonds); an
+    # abbreviation of a tracked brand is a missing alias of that brand, not a new competitor.
+    alias_for: dict[str, list[str]] = {}
+    for key in list(groups):
+        short = groups[key]["names"].most_common(1)[0][0]
+        brand = next((b.name for b in cfg.brands for n in b.all_names if is_acronym(short, n)), None)
+        if brand:
+            alias_for.setdefault(brand, []).append(short)
+            del groups[key]
+            continue
+        other = next((k for k, g in groups.items() if k != key and is_acronym(short, g["names"].most_common(1)[0][0])), None)
+        if other:
+            g, o = groups.pop(key), groups[other]
+            o["names"].update({n: 0 for n in g["names"]})
+            o["answers"] += g["answers"]
+            o["providers"] |= g["providers"]
+            o["prompts"] |= g["prompts"]
+            o["domains"].update(g["domains"])
     rows = []
     for key, g in groups.items():
         share = round(100 * g["answers"] / total, 1) if total else 0.0
         if g["answers"] < min_answers or share < min_share:
             continue
-        name = g["names"].most_common(1)[0][0]
-        domain = _guess_domain(key, g["domains"])
+        name = max(g["names"], key=lambda n: (g["names"][n], len(n)))
+        domain = _guess_domain(list(g["names"]), g["domains"])
         rows.append({"name": name, "aliases": [n for n, _ in g["names"].most_common() if n != name][:4],
                      "domains": [domain] if domain else [], "answers": g["answers"], "share": share,
                      "engines": len(g["providers"]), "prompts": len(g["prompts"])})
     rows.sort(key=lambda r: (-r["answers"], -r["engines"], r["name"].lower()))
-    return {"answers": total, "candidates": rows[:top], "below_threshold": max(0, len(groups) - len(rows))}
+    # Domains engines cite that belong to brands you track but are not configured (e.g. a second TLD).
+    missing_domains = {}
+    for b in cfg.brands:
+        have = {d.lower().removeprefix("www.") for d in b.domains}
+        extra = [(d, n) for d, n in cited.most_common() if d not in have and not any(d.endswith("." + h) for h in have)
+                 and matches_domain(b.all_names, d)]
+        if extra:
+            missing_domains[b.name] = extra[:3]
+    return {"answers": total, "candidates": rows[:top], "below_threshold": max(0, len(groups) - len(rows)),
+            "missing_domains": missing_domains, "missing_aliases": alias_for}
 
 
 def to_yaml(rows: list[dict[str, Any]]) -> str:
-    items = [{k: v for k, v in (("name", r["name"]), ("aliases", r["aliases"]), ("domains", r["domains"])) if v}
+    items = [{k: v for k, v in (("name", r["name"]), ("aliases", r.get("aliases")), ("domains", r.get("domains"))) if v}
              for r in rows]
     return yaml.safe_dump(items, sort_keys=False, allow_unicode=True, default_flow_style=None, width=120)
 
@@ -137,6 +214,9 @@ def rescan(store: Store, run_id: str, cfg: Config) -> dict[str, Any]:
                                 for c in a["citations"]])
         enr = enrich_answer(ans, cfg.brands, cfg.source_categories)
         analysis = dict(a["analysis"])
+        if analysis.get("name_variants"):  # spellings the analyst verified by quote stay counted
+            from .runner import add_missed_mentions
+            add_missed_mentions(enr, analysis["name_variants"], ans.text)
         if analysis.get("discovered"):
             analysis["discovered"] = [n for n in analysis["discovered"] if core(n) not in tracked]
         store.update_answer(a["id"], enr, analysis)

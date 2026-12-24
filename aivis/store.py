@@ -164,6 +164,26 @@ class Store:
             c.execute("UPDATE answers SET mentions_json=?, citations_json=?, analysis_json=? WHERE id=?",
                       (json.dumps(enrichment["mentions"]), json.dumps(enrichment["citations"]), json.dumps(analysis), answer_id))
 
+    def cost_history(self) -> dict[str, Any]:
+        """Average reported cost per answer, by engine model, and per analyst call (all runs in this database)."""
+        eng: dict[str, list[float]] = {}
+        ana: list[float] = []
+        with self._conn() as c:
+            for model, usage, analysis in c.execute(
+                    "SELECT model, usage_json, analysis_json FROM answers WHERE error IS NULL"):
+                u = json.loads(usage or "{}")
+                if u.get("cost_usd"):
+                    eng.setdefault(model or "", []).append(float(u["cost_usd"]))
+                an = json.loads(analysis or "{}")
+                if an.get("cost_usd"):
+                    ana.append(float(an["cost_usd"]))
+        avg = lambda v: {"avg": round(sum(v) / len(v), 5), "n": len(v)}  # noqa: E731
+        return {"engines": {m: avg(v) for m, v in eng.items()}, "analyst": {"*": avg(ana)} if ana else {}}
+
+    def update_sentiment(self, answer_id: int, sentiment: dict[str, Any]) -> None:
+        with self._conn() as c:
+            c.execute("UPDATE answers SET sentiment_json=? WHERE id=?", (json.dumps(sentiment), answer_id))
+
     def reopen_run(self, run_id: str) -> None:
         """Drop failed answers and mark the run as running again, for `aivis run --resume`."""
         with self._conn() as c:

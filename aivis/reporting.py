@@ -1,27 +1,41 @@
 """Run-over-run comparison, Markdown reports and alerts."""
 from __future__ import annotations
 
-import html
 import json
-import re
-import smtplib
-import ssl
 import urllib.request
-from email.message import EmailMessage
 from typing import Any, Optional
 
 from .metrics import compare, compute_metrics
 from .store import Store
 
 
+def _scope(store: Store, run_id: str) -> tuple[set[str], set[str]]:
+    rows = store.answers(run_id)
+    return {a["prompt_id"] + "|" + a["prompt_text"] for a in rows}, {a["provider_id"] for a in rows}
+
+
+def comparable(a: tuple[set[str], set[str]], b: tuple[set[str], set[str]], min_overlap: float = 0.8) -> bool:
+    """Two runs can be compared when they asked mostly the same questions to mostly the same engines.
+    A smoke test with 2 prompts, or a run on another prompt set, would show changes that are only a
+    change of sample."""
+    (pa, ea), (pb, eb) = a, b
+    if not pa or not pb or not (ea & eb):
+        return False
+    return len(pa & pb) / max(len(pa), len(pb)) >= min_overlap and len(ea & eb) / max(len(ea), len(eb)) >= 0.5
+
+
 def previous_run_id(store: Store, run: dict[str, Any]) -> Optional[str]:
-    """The latest finished run for the same brand that started before `run`."""
+    """The latest earlier finished run for the same brand that asked mostly the same prompts to mostly the
+    same engines (see `comparable`)."""
     runs = store.list_runs()  # newest first
     idx = next((i for i, r in enumerate(runs) if r["id"] == run["id"]), None)
     if idx is None:
         return None
-    return next((r["id"] for r in runs[idx + 1:]
-                 if r.get("brand") == run.get("brand") and r["status"] in ("done", "aborted")), None)
+    here = _scope(store, run["id"])
+    for r in runs[idx + 1:]:
+        if r.get("brand") == run.get("brand") and r["status"] in ("done", "partial", "aborted") and comparable(here, _scope(store, r["id"])):
+            return r["id"]
+    return None
 
 
 def metrics_with_delta(store: Store, run_id: str, **filters: Any) -> dict[str, Any]:
@@ -47,6 +61,49 @@ def _v(value: Any, suffix: str = "") -> str:
     return "–" if value is None else f"{value}{suffix}"
 
 
+def summary_lines(m: dict[str, Any], actions: int = 5) -> list[str]:
+    """The report's opening in plain language: where you stand, what holds you back, what to do first.
+    Every sentence is derived from a number in `m`; nothing is said when the data does not support it."""
+    t, o = m["target"], m["overall"]
+    you = o.get(t) or {}
+    if not m["totals"]["eligible"] or not you:
+        return ["No ranked answers in this run."]
+    n_brands, rank = len(m["ranking"]), m.get("target_rank")
+    leader = m.get("leader")
+    ci = you.get("visibility_ci")
+    lines = [f"**{t} ranks {rank} of {n_brands}.** It is named in {you.get('visibility')}% of "
+             f"{m['totals']['eligible']} answers" + (f" (95% range {ci[0]}–{ci[1]}%)" if ci else "") + "."]
+    if leader and leader != t:
+        lv = (o.get(leader) or {}).get("visibility")
+        lines.append(f"{leader} leads with {lv}%.")
+    if you.get("recommendation_rate") is not None:
+        lines.append(f"Engines put {t} forward as an option in {you['recommendation_rate']}% of answers"
+                     + (f" and single it out as the best choice in {you['top_pick_rate']}%." if you.get("top_pick_rate") else "."))
+    levels = [r for r in (m.get("funnel") or {}).get("levels", []) if r["visibility"] is not None]
+    if len(levels) >= 2:
+        lo, hi = min(levels, key=lambda r: r["visibility"]), max(levels, key=lambda r: r["visibility"])
+        if hi["visibility"] - lo["visibility"] >= 10:
+            lines.append(f"By question type it is strongest on {hi['name']} questions ({hi['visibility']}%) and weakest "
+                         f"on {lo['name']} ones ({lo['visibility']}%).")
+    eng = [p for p in m.get("providers") or [] if p.get("target_visibility") is not None and p.get("ok")]
+    if len(eng) >= 2:
+        best, worst = max(eng, key=lambda p: p["target_visibility"]), min(eng, key=lambda p: p["target_visibility"])
+        if best["target_visibility"] - worst["target_visibility"] >= 10:
+            lines.append(f"By engine: best on {best['label']} ({best['target_visibility']}%), weakest on "
+                         f"{worst['label']} ({worst['target_visibility']}%).")
+        memory = [p for p in eng if p.get("grounded_pct") is not None and p["grounded_pct"] < 70]
+        if memory:
+            lines.append("Note: " + ", ".join(f"{p['label']} searched the web in only {p['grounded_pct']}% of answers"
+                                              for p in memory) + "; the rest come from what the model learned in training.")
+    if you.get("low_sample"):
+        lines.append("The sample is small, so treat these numbers as indicative.")
+    lines = [" ".join(lines)]
+    acts = (m.get("actions") or [])[:actions]
+    if acts:
+        lines += ["", "**What to do first:**", ""] + [f"{i}. {a['title']}" for i, a in enumerate(acts, start=1)]
+    return lines
+
+
 def markdown_report(m: dict[str, Any], top: int = 10) -> str:
     t = m["target"]
     you = m["overall"].get(t) or {}
@@ -59,13 +116,14 @@ def markdown_report(m: dict[str, Any], top: int = 10) -> str:
            f"{m['totals']['prompts']} prompt(s)."]
     if delta:
         out.append(f"Compared with run `{delta['previous_run']['id']}` ({(delta['previous_run'].get('started_at') or '')[:10]}).")
-    if you.get("low_sample"):
-        out.append("\n> Small sample: fewer than 10 ranked answers. Treat the numbers as indicative; add prompts or repeats.")
+    out += ["", "## Summary", ""] + summary_lines(m)
     ci = you.get("visibility_ci")
     out += ["", "## Where you stand", "",
             "| Metric | Value |", "|---|---|",
             f"| Rank | {_v(m.get('target_rank'))} of {len(m['ranking'])}{_d(delta.get('target_rank'), '', invert=True)} |",
             f"| Recommended | {_v(you.get('recommendation_rate'), '%')}{_d(dy.get('recommendation_rate'), ' pts')} of answers put you forward as an option |",
+            f"| Top pick | {_v(you.get('top_pick_rate'), '%')} of answers single you out as the best choice |",
+            f"| From live search / from memory | {_v(you.get('visibility_search'), '%')} / {_v(you.get('visibility_memory'), '%')} |",
             f"| Visibility | {_v(you.get('visibility'), '%')}{_d(dy.get('visibility'), ' pts')}"
             + (f" · 95% range {ci[0]}–{ci[1]}%" if ci else "") + " |",
             f"| Share of voice | {_v(you.get('share_of_voice'), '%')}{_d(dy.get('share_of_voice'), ' pts')} |",
@@ -209,74 +267,3 @@ _CSS = ("body{font:15px/1.5 -apple-system,Segoe UI,Helvetica,Arial,sans-serif;co
         "padding-bottom:4px}table{border-collapse:collapse;width:100%;margin:8px 0}th,td{border:1px solid #e3e5e8;"
         "padding:6px 9px;text-align:left;font-size:14px}th{background:#f5f6f8}code{background:#f0f1f3;padding:1px 4px;"
         "border-radius:3px}")
-
-
-def _inline(text: str) -> str:
-    s = html.escape(text, quote=False)
-    s = re.sub(r"\*\*(.+?)\*\*", r"<strong>\1</strong>", s)
-    return re.sub(r"`([^`]+)`", r"<code>\1</code>", s)
-
-
-def html_report(markdown: str, title: str = "AI visibility report") -> str:
-    """Render the subset of Markdown that `markdown_report` produces. All text is escaped."""
-    out: list[str] = []
-    lines = markdown.splitlines()
-    i = 0
-    while i < len(lines):
-        ln = lines[i]
-        if ln.startswith("#"):
-            level = min(len(ln) - len(ln.lstrip("#")), 3)
-            out.append(f"<h{level}>{_inline(ln.lstrip('#').strip())}</h{level}>")
-        elif ln.startswith("|"):
-            rows = []
-            while i < len(lines) and lines[i].startswith("|"):
-                rows.append([c.strip() for c in lines[i].strip().strip("|").split("|")])
-                i += 1
-            body = [r for r in rows[1:] if not all(set(c) <= set("-: ") for c in r)]
-            out.append("<table><thead><tr>" + "".join(f"<th>{_inline(c)}</th>" for c in rows[0]) + "</tr></thead><tbody>"
-                       + "".join("<tr>" + "".join(f"<td>{_inline(c)}</td>" for c in r) + "</tr>" for r in body) + "</tbody></table>")
-            continue
-        elif re.match(r"^(- |\d+\. )", ln):
-            tag = "ul" if ln.startswith("- ") else "ol"
-            items = []
-            while i < len(lines) and re.match(r"^(- |\d+\. )", lines[i]):
-                item = re.sub(r"^(- |\d+\. )", "", lines[i])
-                items.append(f"<li>{_inline(item)}</li>")
-                i += 1
-            out.append(f"<{tag}>{''.join(items)}</{tag}>")
-            continue
-        elif ln.strip():
-            out.append(f"<p>{_inline(ln)}</p>")
-        i += 1
-    return (f"<!doctype html><html><head><meta charset=\"utf-8\"><title>{html.escape(title)}</title>"
-            f"<style>{_CSS}</style></head><body>{''.join(out)}</body></html>")
-
-
-def send_email(to: list[str], subject: str, markdown: str, *, host: str, port: int = 587, user: Optional[str] = None,
-               password: Optional[str] = None, sender: Optional[str] = None, smtp: Any = None) -> None:
-    """Send the report as a multipart (text + HTML) message. The connection is always encrypted:
-    implicit TLS on port 465, STARTTLS otherwise; it refuses to continue without it."""
-    if not to or any("@" not in a or re.search(r"[\r\n,;<>]", a) for a in to):
-        raise ValueError("give one or more plain email addresses")
-    msg = EmailMessage()
-    msg["Subject"] = " ".join(subject.split())
-    msg["From"] = sender or user or ""
-    msg["To"] = ", ".join(to)
-    if not msg["From"]:
-        raise ValueError("set SMTP_FROM (or SMTP_USER) as the sender address")
-    msg.set_content(markdown)
-    msg.add_alternative(html_report(markdown, subject), subtype="html")
-    ctx = ssl.create_default_context()
-    if smtp is not None:  # injected in tests
-        client = smtp
-    elif int(port) == 465:
-        client = smtplib.SMTP_SSL(host, int(port), timeout=30, context=ctx)
-    else:
-        client = smtplib.SMTP(host, int(port), timeout=30)
-        client.starttls(context=ctx)
-    try:
-        if user and password:
-            client.login(user, password)
-        client.send_message(msg)
-    finally:
-        client.quit()

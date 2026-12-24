@@ -5,12 +5,13 @@ import pytest
 
 from aivis import secrets as sec
 from aivis.analysis import categorize_domain
-from aivis.config import ConfigError, ProviderConfig, RunConfig, load_config
+from aivis.config import ConfigError, load_config
 from aivis.metrics import compute_metrics
 from aivis.models import Citation
-from aivis.providers import build_provider
 from aivis.providers.mock import MockProvider
-from aivis.providers.serp_providers import NO_OVERVIEW
+from aivis.metrics import NO_OVERVIEW_PREFIX
+
+NO_OVERVIEW = NO_OVERVIEW_PREFIX + " for this query]"
 from aivis.runner import run_tracking
 from aivis.store import Store
 
@@ -96,21 +97,6 @@ def test_secret_inside_models_entry_is_rejected(tmp_path):
         load_config(_write(tmp_path, bad))
 
 
-def test_openai_compatible_keeps_label():
-    pc = ProviderConfig(id="local", type="openai_compatible", model="llama3", base_url="http://localhost:11434/v1",
-                        label="Local Llama")
-    assert build_provider(pc, RunConfig()).label == "Local Llama"
-
-
-def test_empty_dataforseo_ai_mode_is_an_error(monkeypatch):
-    monkeypatch.setenv("DATAFORSEO_LOGIN", "login")
-    monkeypatch.setenv("DATAFORSEO_PASSWORD", "pw")
-    empty = {"status_code": 20000, "tasks": [{"status_code": 20000, "result": [{"items": []}]}]}
-    monkeypatch.setattr("aivis.providers.serp_providers._http_json", lambda *a, **k: empty)
-    p = build_provider(ProviderConfig(id="d", type="dataforseo", options={"engine": "ai_mode"}), RunConfig())
-    assert not p.query("best tools").ok
-
-
 def test_schedule_creates_log_folder(tmp_path, capsys):
     from aivis.cli import main
     main(["-c", str(_write(tmp_path)), "schedule", "--format", "cron"])
@@ -158,24 +144,3 @@ def test_keys_command_reports_config_errors(tmp_path):
         main(["-c", str(bad), "keys"])
 
 
-def test_dashboard_job_error_redacts_known_values(tmp_path, monkeypatch, no_keyring):
-    import re
-    import time
-    from aivis.dashboard.app import create_app
-    cfg_path = _write(tmp_path, CONFIG.replace(
-        "providers:\n", "providers:\n  - {id: or, type: openrouter, model: x/y, enabled: false}\n"))
-    monkeypatch.setenv("OPENROUTER_API_KEY", "plainvaluewithoutshape42")
-
-    def boom(*a, **k):
-        raise RuntimeError("upstream rejected plainvaluewithoutshape42")
-    monkeypatch.setattr("aivis.runner.run_tracking", boom)
-    cfg = load_config(cfg_path)
-    c = create_app(cfg.db_path, config_path=cfg_path).test_client()
-    csrf = re.search(r'name="csrf-token" content="([^"]+)"', c.get("/").get_data(as_text=True)).group(1)
-    assert c.post("/api/job", json={}, headers={"X-CSRF-Token": csrf}).status_code == 200
-    for _ in range(100):
-        j = c.get("/api/job").get_json()
-        if not j["running"]:
-            break
-        time.sleep(0.02)
-    assert j["error"] and "plainvaluewithoutshape42" not in j["error"]

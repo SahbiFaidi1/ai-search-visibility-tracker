@@ -2,12 +2,11 @@
 #
 # 1. Create a (private) repo with your config.yaml at the root.
 # 2. Copy this file to .github/workflows/aivis-weekly.yml in that repo.
-# 3. Settings -> Secrets and variables -> Actions: add the keys your engines use,
-#    e.g. OPENROUTER_API_KEY, SERPAPI_API_KEY, DATAFORSEO_LOGIN, DATAFORSEO_PASSWORD.
+# 3. Settings -> Secrets and variables -> Actions: add OPENROUTER_API_KEY.
 #    GitHub masks them in logs; aivis also redacts them from errors and stored data.
 # 4. Each run keeps the database in the Actions cache (for trends) and uploads
 #    the database, a JSON report and CSV exports as a workflow artifact.
-#    Download the artifact and open it with:  aivis dashboard --db aivis.db
+#    To read it with Claude, download the artifact and point `aivis mcp` at it (AIVIS_DB=aivis.db).
 name: aivis weekly
 
 on:
@@ -34,7 +33,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - run: pip install "aivis[all] @ git+https://github.com/SahbiFaidi1/ai-search-visibility-tracker"
+      - run: pip install "aivis @ git+https://github.com/SahbiFaidi1/ai-search-visibility-tracker"
 
       - name: Restore history
         uses: actions/cache/restore@v4
@@ -46,13 +45,6 @@ jobs:
       - name: Run
         env:
           OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
-          SERPAPI_API_KEY: ${{ secrets.SERPAPI_API_KEY }}
-          DATAFORSEO_LOGIN: ${{ secrets.DATAFORSEO_LOGIN }}
-          DATAFORSEO_PASSWORD: ${{ secrets.DATAFORSEO_PASSWORD }}
-          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
-          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
-          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
-          PERPLEXITY_API_KEY: ${{ secrets.PERPLEXITY_API_KEY }}
         run: |
           aivis run --json > report.json
           aivis export -o exports/answers.csv

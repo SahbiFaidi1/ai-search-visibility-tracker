@@ -1,22 +1,20 @@
 # Contributing
 
-Thanks for helping. Bug reports, new engines, metrics and dashboard improvements are all welcome.
+Thanks for helping. Bug reports, metrics, analysis and MCP tool improvements are all welcome.
 
 ## Setup
 
 ```bash
 git clone https://github.com/SahbiFaidi1/ai-search-visibility-tracker && cd ai-search-visibility-tracker
 python -m venv .venv && source .venv/bin/activate
-pip install -e ".[all,dev]"
-pytest
-aivis init && aivis demo && aivis dashboard --db data/demo.db   # no keys needed
+pip install -e ".[dev]"
+pytest -q    # no keys needed: tests use the offline mock engine
 ```
 
 ## Ground rules
 
 - **No keys in the repo, tests or issues.** Tests must run offline: use the `mock` engine or SDK-shaped fixtures, as in `tests/test_v3.py`. CI has no API keys.
 - **Keys only through `aivis.secrets.get_secret`.** Never read them from config values, and never log, store or return them. A new engine that needs more than one secret should list it in `ProviderConfig.secret_names`.
-- **Every dashboard write goes through the CSRF guard.** New state-changing routes must respect `read_only`, and anything touching keys must stay loopback-only.
 - **Keep it dependency-light.** Provider SDKs are optional extras, imported lazily inside the adapter.
 - Add or update a test with each change, and keep `pytest` green.
 

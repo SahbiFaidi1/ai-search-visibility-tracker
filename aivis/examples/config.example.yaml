@@ -1,10 +1,7 @@
 # AI Search Visibility Tracker configuration.
-# Copy to config.yaml (`aivis init`), edit brand / competitors / prompts, then add keys with
-# `aivis keys set NAME`. Keys never go in this file: providers name the variable (api_key_env).
-#   aivis run --dry-run     shows every engine, call count and which keys are missing
-#   aivis check             one tiny live call per engine
-#   aivis run --summary     the real thing
-#   aivis dashboard         http://127.0.0.1:5050
+# Usually drafted for you: ask Claude to set up tracking for your website (the `setup_from_website`
+# tool), or run `aivis setup example.com`. The only key is OPENROUTER_API_KEY, stored with
+# `aivis keys set OPENROUTER_API_KEY`; keys never go in this file.
 
 # The brand you are tracking. Names and aliases are matched as whole words, case-insensitive.
 # Domains classify citations ("is the AI citing your site?"). The description feeds `aivis suggest`.
@@ -21,7 +18,7 @@ brand:
   #   - <Brand> has a free plan
 
 # Everyone you want ranked against. Untracked names the engines recommend show up under
-# "Discovered competitors" in the dashboard, so you can add them here later.
+# discovered competitors (the `discover_competitors` tool), so you can add them later.
 competitors:
   - name: Jira
     aliases: [Atlassian Jira]
@@ -41,7 +38,7 @@ competitors:
 # What a real buyer would type into an AI assistant. Keep most prompts non-branded:
 # that is where you win or lose against competitors.
 #   category: discovery | comparison | branded   (branded prompts are excluded from the ranking)
-#   topic:    free text; the dashboard breaks visibility down by topic
+#   topic:    free text; results are broken down by topic
 #   tags:     optional, free text
 # Run `aivis suggest` to draft more from your brand description.
 # Optional per prompt: persona (who is asking), intent (informational | commercial | ...),
@@ -70,85 +67,35 @@ prompts:
     category: branded
 
 # ---------------------------------------------------------------------------------------
-# Engines. Each entry (or each model in a `models:` list) becomes one column in the report.
-# Engines whose key is missing are skipped, so you can leave everything enabled and only
-# fill in the keys you have.
+# Engines. Everything runs through one OpenRouter key. Each model in `models:` becomes one
+# engine in the results, answering with live web search (the `openrouter:web_search` tool:
+# native search for OpenAI, Anthropic, xAI and Perplexity models, Google Search grounding
+# for Gemini, Exa for the rest). Model ids: https://openrouter.ai/models
 # ---------------------------------------------------------------------------------------
 providers:
-  # One OpenRouter key -> every major model, each answering with live web search
-  # (the `openrouter:web_search` server tool: native search for OpenAI, Anthropic, xAI and
-  # Perplexity models, Google Search grounding for Gemini, Exa for the rest).
-  # Model ids: https://openrouter.ai/models  (aivis providers lists the types)
   - id: or
     type: openrouter
     models:
-      - openai/gpt-6.2-sol            # ChatGPT
-      - anthropic/claude-sonnet-5.5   # Claude
-      - google/gemini-3.8-flash       # Gemini
-      - x-ai/grok-4.7                 # Grok
-      - perplexity/sonar-pro          # Perplexity
-      - deepseek/deepseek-v4.1-flash  # DeepSeek
-      - meta/muse-ember               # Meta AI
-      - mistralai/mistral-large-4-0   # Le Chat
-      - qwen/qwen3.8-flash            # Qwen
-      - moonshotai/kimi-k3.1-pro      # Kimi
+      - openai/gpt-6.2-sol            # ChatGPT   (~$0.14 per answer with search)
+      - anthropic/claude-sonnet-5.5   # Claude    (~$0.07)
+      - google/gemini-3.8-flash       # Gemini    (~$0.02)
+      - perplexity/sonar-pro          # Perplexity (~$0.015)
+      # More engines people use; each adds its own column and cost:
+      # - x-ai/grok-4.7                 # Grok
+      # - deepseek/deepseek-v4.1-flash  # DeepSeek
+      # - meta/muse-ember               # Meta AI
+      # - mistralai/mistral-large-4-0   # Le Chat
+      # - qwen/qwen3.8-flash            # Qwen
+      # - moonshotai/kimi-k3.1-pro      # Kimi
     # search_engine: auto             # auto | native | exa | parallel | perplexity | firecrawl
     # max_results: 5
 
-  # What people actually see on Google (needs SERPAPI_API_KEY).
-  - id: google-ai-mode
-    type: serpapi
-    engine: google_ai_mode
-  - id: google-aio
-    type: serpapi
-    engine: google_ai_overview        # answers "[No AI Overview...]" when Google shows none
-
-  # Answers scraped from the ChatGPT / Gemini consumer apps (needs DATAFORSEO_LOGIN + _PASSWORD).
-  - id: chatgpt-ui
-    type: dataforseo
-    engine: chat_gpt
-  - id: gemini-ui
-    type: dataforseo
-    engine: gemini
-    enabled: false
-
-  # Direct vendor APIs, if you prefer your own keys over OpenRouter. Enable the ones you use
-  # and remove the same model from the OpenRouter list to avoid paying twice.
-  - id: chatgpt
-    type: openai
-    model: gpt-6.2-sol
-    enabled: false
-  - id: claude
-    type: anthropic
-    model: claude-sonnet-5-5
-    enabled: false
-  - id: gemini
-    type: gemini
-    model: gemini-3.8-flash
-    enabled: false
-  - id: perplexity
-    type: perplexity
-    preset: low                       # Perplexity Agent API; or `api: chat` + `model: sonar-pro`
-    enabled: false
-  - id: mistral
-    type: mistral
-    model: mistral-medium-latest
-    enabled: false
-
-  # Any OpenAI-compatible endpoint (Groq, Together, Ollama, a local model...).
-  - id: local
-    type: openai_compatible
-    enabled: false
-    base_url: http://localhost:11434/v1
-    api_key_env: OLLAMA_API_KEY
-    model: llama3.3
-
-  # The analyst: a cheap model that reads every answer (sentiment, how each brand is
-  # described, which other brands were recommended). Disabled = not an engine column,
-  # but still usable as analysis.provider.
+  # The analyst: reads every answer (which brands are recommended or the best choice, sentiment,
+  # objections, missing information, competitors). About $0.01 per answer. Disabled = not an
+  # engine, but used as analysis.provider.
   - id: analyst
     type: openrouter
-    model: openai/gpt-6-luna
+    model: anthropic/claude-sonnet-5.5
     web_search: false
     enabled: false
 
@@ -164,7 +111,7 @@ run:
   timeout_seconds: 120
   retries: 2
   system_prompt: null           # optional, sent to engines that support one
-  country: US                   # ISO country for localised search (OpenAI, OpenRouter, SerpApi, DataForSEO)
+  country: US                   # ISO country for localised web search; a prompt's `market` overrides it
   language: en
 
 analysis:

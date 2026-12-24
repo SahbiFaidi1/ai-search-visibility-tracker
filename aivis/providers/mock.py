@@ -1,5 +1,5 @@
 """Offline provider that fabricates plausible answers. Deterministic per prompt so repeated
-runs are comparable. Used for tests and for trying the dashboard without keys. It also acts
+runs are comparable. Used for tests and for trying the tool without keys. It also acts
 as the analyst and as the prompt-suggestion model."""
 from __future__ import annotations
 
@@ -48,7 +48,8 @@ class MockProvider(Provider):
         rng = self._rng(prompt)
         brands = list(self._brands) or ["Alpha", "Beta", "Gamma"]
         named = [b for b in brands if re.search(rf"(?<!\w){re.escape(b)}(?!\w)", prompt, re.I)]
-        k = rng.randint(max(1, len(brands) // 3), max(1, min(len(brands), 5)))
+        hi = max(1, min(len(brands), 5))
+        k = rng.randint(min(hi, max(1, len(brands) // 3)), hi)
         chosen = rng.sample(brands, k)
         if rng.random() > 0.4:
             chosen.insert(rng.randint(0, len(chosen)), rng.choice(_UNTRACKED))
@@ -87,12 +88,15 @@ class MockProvider(Provider):
             names = [n.strip() for n in (m.group(1) if m else "").split(",") if n.strip() and n.strip() != "(none)"]
             ans = prompt.split('Answer to analyse:', 1)[-1]
             other = [u for u in _UNTRACKED if u in ans]
-            brands = {n: {"role": rng.choice(["recommended", "recommended", "mentioned"]),
+            brands = {n: {"role": rng.choice(["top_pick", "recommended", "recommended", "recommended", "mentioned"]),
                           "sentiment": rng.choice(["positive", "positive", "neutral", "negative"]),
-                          "descriptors": rng.sample(["strong network", "founder-friendly", "early-stage focus",
-                                                     "slow decisions", "hands-on support", "sector expertise"], 2),
-                          "objections": rng.sample(["limited track record", "small cheque sizes", "narrow sector focus",
-                                                    "slow to respond", "little public information"],
+                          "descriptors": rng.sample(["easy to use", "good value", "strong integrations",
+                                                     "slow support", "enterprise focus", "fast setup"], 2),
+                          "objections": rng.sample([{"text": "expensive for small teams", "kind": "drawback"},
+                                                    {"text": "limited integrations", "kind": "drawback"},
+                                                    {"text": "slow to respond", "kind": "drawback"},
+                                                    {"text": "pricing not published", "kind": "missing_information"},
+                                                    {"text": "no customer references found", "kind": "missing_information"}],
                                                    rng.choice([0, 0, 1, 2]))}
                       for n in names}
             n_facts = len(re.findall(r"^    \d+\. ", prompt, re.M))

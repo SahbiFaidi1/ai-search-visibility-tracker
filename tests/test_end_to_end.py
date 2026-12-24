@@ -1,4 +1,4 @@
-"""Full pipeline with the mock provider: config -> run -> store -> metrics -> dashboard API."""
+"""Full pipeline with the mock provider: config -> run -> store -> metrics."""
 import textwrap
 
 import pytest
@@ -32,7 +32,8 @@ providers:
   - id: mock-b
     type: mock
   - id: chatgpt
-    type: openai
+    type: openrouter
+    model: openai/gpt-6.2-sol
     enabled: false
 run:
   repeats: 2
@@ -87,25 +88,6 @@ def test_check_and_run_and_metrics(cfg):
     assert m["sources"] and all("answer_pct" in s for s in m["sources"])
     # sentiment was judged for at least one mention
     assert any(a["sentiment"] for a in answers)
-
-
-def test_dashboard_api(cfg):
-    from aivis.dashboard.app import create_app
-
-    run_id = run_tracking(cfg, log=lambda s: None, sentiment=False)
-    app = create_app(cfg.db_path)
-    client = app.test_client()
-    assert client.get("/").status_code == 200
-    runs = client.get("/api/runs").get_json()
-    assert runs[0]["id"] == run_id
-    data = client.get("/api/run/latest").get_json()
-    assert data["run"]["id"] == run_id and data["target"] == "Tesla"
-    aid = data["prompts"][0]["cells"]["mock-a"]["answer_ids"][0]
-    ans = client.get(f"/api/answer/{aid}").get_json()
-    assert ans["text"] and "mentions" in ans
-    t = client.get("/api/trend").get_json()
-    assert t["points"] and "Tesla" in t["series"]
-    assert client.get("/api/run/nope").status_code == 404
 
 
 def test_run_filters_and_limit(cfg):

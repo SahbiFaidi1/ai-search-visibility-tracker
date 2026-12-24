@@ -10,8 +10,6 @@ from aivis.config import AnalysisConfig, load_config
 from aivis.judge import analyse_answer, parse_analysis
 from aivis.logs import analyse_logs, parse_line
 from aivis.metrics import compare, compute_metrics, wilson
-from aivis.models import Citation
-from aivis.providers.mock import MockProvider
 from aivis.reporting import check_alerts, markdown_report, metrics_with_delta, send_webhook
 from aivis.runner import run_tracking
 from aivis.store import Store
@@ -149,7 +147,7 @@ def test_compare_and_alerts():
     assert not any("Visibility" in x for x in check_alerts(b))
 
 
-def test_run_report_and_dashboard_delta(cfg):
+def test_run_report_and_delta(cfg):
     for _ in range(2):
         run_tracking(cfg, log=lambda s: None)
     store = Store(cfg.db_path)
@@ -160,12 +158,8 @@ def test_run_report_and_dashboard_delta(cfg):
     md = markdown_report(m)
     for part in ("# AI visibility report: Acme", "## Where you stand", "95% range", "## By persona", "## What to do next"):
         assert part in md
-    from aivis.dashboard.app import create_app
-    c = create_app(cfg.db_path, config_path=cfg.source_path).test_client()
-    d = c.get(f"/api/run/{rid}").get_json()
-    assert d["delta"]["previous_run"]["id"] == m["delta"]["previous_run"]["id"] and "facts" in d and "objections" in d
     first = store.list_runs()[-1]["id"]
-    assert c.get(f"/api/run/{first}").get_json()["delta"] is None
+    assert metrics_with_delta(store, first)["delta"] is None
 
 
 def test_cli_report_and_alerts(cfg, capsys, tmp_path):

@@ -1,32 +1,33 @@
 # aivis
 
-Python 3.10+. `CONTRIBUTING.md` has the ground rules and the steps for adding an engine.
+Python 3.10+. An MCP server (`aivis mcp`) that Claude uses to run and read AI-visibility tracking through one OpenRouter key; the CLI shares the same code. `CONTRIBUTING.md` has the ground rules.
 
 ## Commands
 
 ```bash
 python -m venv .venv && source .venv/bin/activate
-pip install -e ".[all,dev]"
+pip install -e ".[dev]"
 pytest -q                          # offline, a few seconds
 pytest -q tests/test_security.py   # one file
-aivis init && aivis demo && aivis dashboard --db data/demo.db    # try it without keys
+aivis run --dry-run                # counts calls and cost, sends nothing
 ```
 
-CI installs only `.[dev]`, on Python 3.10 to 3.13. A provider SDK imported at module level passes locally and fails there, so import SDKs inside the adapter.
+CI installs only `.[dev]`, on Python 3.10 to 3.13. Import optional SDKs (the `google` extra) inside the function that needs them.
 
-**`aivis run` and `aivis check` call paid APIs.** Don't run them unless asked. Use the `mock` engine, `aivis demo` or `aivis run --dry-run`.
+**`aivis run`, `check`, `setup`, `suggest` and `reanalyse` call paid APIs**, and so do the matching MCP tools. Don't run them unless asked. Use the `mock` engine or `--dry-run`.
 
 ## Rules that are easy to break
 
 - `config.example.yaml` and `aivis/examples/config.example.yaml` must be identical, and so must `.env.example` and `aivis/examples/env.example`. A test checks this.
 - Read keys only through `aivis.secrets.get_secret`. Never log, store or return one.
 - Tests never use the network. Test parsers with response fixtures shaped like the real API.
-- Every state-changing dashboard route goes through the CSRF guard and respects `read_only`. Anything that touches keys works on localhost only.
+- Every MCP tool that starts a run or a batch of analyst calls requires `max_cost`. No tool returns or accepts a key.
+- `aivis mcp` speaks JSON-RPC on stdout: never print to stdout while serving.
 - Existing databases must still open: put schema changes in the migration in `aivis/store.py`.
-- Don't add a default cap on searches, tokens or cost. A cap changes the answer being measured, so limits stay opt-in.
+- Don't add a default cap on an engine's searches, tokens or cost. A cap changes the answer being measured, so limits stay opt-in.
 
 ## Code Review Rules
 
-- Flag a key or raw provider error that could reach the database, an export, a log or the dashboard.
+- Flag a key or raw provider error that could reach the database, an export, a log or an MCP tool result.
 - Flag a changed metric definition that isn't updated in the README table.
 - Flag a new engine without an offline parser test.

@@ -1,4 +1,5 @@
-# aivis: GEO / AI-search visibility tracker
+# aivis: AI search visibility tracker, for scheduled runs on a server or in CI.
+# (For use with Claude, install it locally and add `aivis mcp` to Claude; see the README.)
 #   docker build -t aivis .
 #   docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/work" -e OPENROUTER_API_KEY aivis run --summary
 # Keys are passed at run time (env vars or *_FILE secrets). Never bake them into the image.
@@ -16,12 +17,11 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 WORKDIR /src
 COPY pyproject.toml README.md ./
 COPY aivis ./aivis
-RUN pip install ".[all]" && rm -rf /src
+RUN pip install . && rm -rf /src
 
 RUN useradd --create-home --uid 10001 aivis && mkdir -p /work && chown aivis /work
 USER aivis
 WORKDIR /work
 
-EXPOSE 5050
 ENTRYPOINT ["aivis"]
 CMD ["--help"]

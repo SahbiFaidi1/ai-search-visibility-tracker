@@ -15,7 +15,7 @@ PLAYBOOK = {
     "editorial": "Get featured on {d}: guest article, expert quote, or inclusion in its lists and comparisons.",
     "ugc": "Join the conversation on {d}: answer the threads where competitors are recommended, with genuine, disclosed participation.",
     "review": "Build out your profile and collect reviews on {d}.",
-    "reference": "Make sure {d} has a complete, accurate entry for you (description, founding, team, portfolio, links).",
+    "reference": "Make sure {d} has a complete, accurate entry for you (what you offer, for whom, where, key numbers, links).",
     "video": "Publish or get featured in videos on {d} covering these questions.",
     "social": "Post on {d} about these topics so engines find first-party commentary from your team.",
     "institutional": "Look for listings, programmes or partner pages on {d}.",
@@ -52,7 +52,8 @@ def recommendations(m: dict[str, Any]) -> list[dict[str, Any]]:
             "Publish a page per question (or a strong FAQ/comparison section) that answers it directly, names "
             "your differentiators and links to proof. Engines quote pages that answer the exact question.",
             [f"“{g['text']}” — missing on {len(g['missing_engines'])} engine(s); "
-             f"shown instead: {', '.join(c['brand'] for c in g['competitors'][:3]) or '-'}" for g in top],
+             f"shown instead: {', '.join(c['brand'] for c in g['competitors'][:3]) or '-'}"
+             + (f"; those answers relied on {', '.join(g['sources'][:3])}" if g.get("sources") else "") for g in top],
             sum(g["score"] for g in gaps)))
 
     # 2. Source gaps -> earned media, grouped by the top domains
@@ -143,6 +144,56 @@ def recommendations(m: dict[str, Any]) -> list[dict[str, Any]]:
             "that addresses it directly with evidence (numbers, customer proof, a comparison), and respond "
             "where the claim originates.",
             o["domains"] or [], o["count"] / 2))
+
+    # 6c2. What the answers say they could not find about you
+    gaps_info = (m.get("info_gaps") or {}).get(target) or []
+    if sum(g["count"] for g in gaps_info) >= 2:
+        n = sum(g["count"] for g in gaps_info)
+        out.append(_a(
+            "owned", "high" if n >= 5 else "medium", "Publish the facts engines say they cannot find",
+            f"In {n} answer(s) the engine said something about you is unknown, unclear or unpublished. Engines "
+            "fill such gaps with a competitor that states it. Put each fact on your own site in plain text (an "
+            "FAQ or facts page, with numbers), and make sure the reference sites engines cite say the same.",
+            [f"“{g['gap']}” — {g['count']}x on {len(g['providers'])} engine(s)" for g in gaps_info[:6]], 2 + n))
+
+    # 6c3. Live search vs. training data
+    vs, vm = you.get("visibility_search"), you.get("visibility_memory")
+    if vs is not None and vm is not None and you.get("answers", 0) >= 20:
+        if vm - vs >= 15:
+            out.append(_a(
+                "owned", "high", "Make live search find you",
+                f"Engines name you in {vm}% of answers they write from memory but only {vs}% of answers based on a "
+                "web search. The model knows you, but the pages it finds when it searches don't mention you. Get onto "
+                "the pages that rank for these questions and publish pages that answer them.",
+                [f"visibility from search {vs}%, from memory {vm}%"], (vm - vs) / 5))
+        elif vs - vm >= 15:
+            out.append(_a(
+                "earned", "medium", "Build the long-term presence models learn from",
+                f"When engines answer from memory they name you in {vm}% of answers, against {vs}% when they search. "
+                "Models learn brands from widely published, consistent sources: reference sites, press, encyclopedias, "
+                "directories and frequently linked articles. Keep those complete and consistent.",
+                [f"visibility from search {vs}%, from memory {vm}%"], (vs - vm) / 8))
+
+    # 6c4. Named, but rarely the first choice
+    ldr = overall.get(leader) or {}
+    tp, ltp = you.get("top_pick_rate"), ldr.get("top_pick_rate")
+    if leader != target and tp is not None and ltp and you.get("mentioned", 0) >= 5 and ltp - tp >= 10:
+        out.append(_a(
+            "owned", "medium", "Become the first choice, not one of the list",
+            f"{leader} is singled out as the best option in {ltp}% of answers, you in {tp}%. Engines pick a favourite "
+            "when a source states a clear reason: who it is best for, proof, and comparisons that name the alternatives.",
+            [f"top pick rate: you {tp}%, {leader} {ltp}%"], (ltp - tp) / 5))
+
+    # 6c5. Reference and review sites the engines lean on most
+    gap_domains = {s["domain"] for s in (m.get("source_gaps") or [])[:5]}
+    for s in [s for s in (m.get("sources") or []) if s.get("category") in ("reference", "review")
+              and s["domain"] not in gap_domains and s.get("answers", 0) >= max(3, 0.05 * eligible)][:3]:
+        out.append(_a(
+            "earned", "medium" if s["answers"] >= 0.1 * eligible else "low",
+            f"Check your profile on {s['domain']}",
+            PLAYBOOK[s["category"]].format(d=s["domain"]) + f" Engines cited it in {s['answers']} answer(s); "
+            "what it says about you is what they repeat.",
+            [f"cited in {s['answers']} answer(s) on {len(s['providers'])} engine(s)"], s["answers"] / 4))
 
     # 6d. Searches the engines run where you are never cited
     fgaps = ((m.get("fanout") or {}).get("gaps") or [])[:5]

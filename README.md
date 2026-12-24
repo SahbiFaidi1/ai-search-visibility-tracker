@@ -31,7 +31,7 @@ pipx install git+https://github.com/SahbiFaidi1/ai-search-visibility-tracker
 
 `uv tool install git+https://github.com/SahbiFaidi1/ai-search-visibility-tracker` works too. Either one puts the `aivis` command on your PATH.
 
-**2. Connect what you already have.** Any one of these is enough, and you can combine them:
+**2. Connect what you already have.** Any one of these is enough, none is required, and you can combine them. If one stops working, a run continues with the others:
 
 | Connection | How | What you can measure | Paid by |
 |---|---|---|---|
@@ -183,6 +183,7 @@ See [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## History
 
+- **v4.1.1:** a run continues with whatever is connected; with several accounts, setup asks which to use.
 - **v4.1:** connect what you have: a Claude or ChatGPT subscription, a direct API key, or OpenRouter. Choose models in the chat or on a small local page.
 - **v4.0:** MCP-first. Claude sets up, runs and reads everything, with one OpenRouter key. The web dashboard, HTML and email reports, Google AI Mode / Overviews (SerpApi) and consumer-app capture (DataForSEO) were removed. Runs cut short are now marked `partial`, not `aborted`.
 - **v3.5:** works for any brand: setup from a website, per-prompt markets, presets and cost estimates, best-choice and search-vs-memory metrics, false-mention filtering, missing-information actions, re-analysis.

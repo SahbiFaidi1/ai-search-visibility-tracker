@@ -409,6 +409,20 @@ def check_providers(cfg: Config, only: Optional[list[str]] = None, log: Progress
     return results
 
 
+def needs_analysis(a: dict[str, Any], scope: str) -> bool:
+    """Whether `reanalyse` with this scope reads the stored answer again."""
+    from .judge import ANALYSIS_VERSION
+    if a.get("error") or not (a.get("text") or "").strip() or (a.get("text") or "").startswith(NO_OVERVIEW):
+        return False
+    an = a["analysis"] or {}
+    if scope == "all" or not an:
+        return True
+    if scope == "old" and (an.get("v") or 1) < ANALYSIS_VERSION:
+        return True
+    roles = an.get("roles") or {}
+    return any(m["brand"] not in roles for m in a["mentions"])
+
+
 def reanalyse(cfg: Config, run_id: str, *, scope: str = "missing", max_cost: Optional[float] = None,
               log: Progress = print, store: Optional[Store] = None) -> dict[str, Any]:
     """Run the analyst again on a stored run, without asking the engines again.
@@ -425,22 +439,10 @@ def reanalyse(cfg: Config, run_id: str, *, scope: str = "missing", max_cost: Opt
     judge = build_analyst(cfg, [], log)
     if judge is None:
         raise ProviderError("No analyst available. Set analysis.provider in config.yaml and its key.")
-    from .judge import ANALYSIS_VERSION
     tracked = [b.name for b in cfg.brands]
     secrets = known_values(cfg.required_secrets(include_disabled=True))
 
-    def wanted(a: dict[str, Any]) -> bool:
-        if a.get("error") or not (a.get("text") or "").strip() or (a.get("text") or "").startswith(NO_OVERVIEW):
-            return False
-        an = a["analysis"] or {}
-        if scope == "all" or not an:
-            return True
-        if scope == "old" and (an.get("v") or 1) < ANALYSIS_VERSION:
-            return True
-        roles = an.get("roles") or {}
-        return any(m["brand"] not in roles for m in a["mentions"])
-
-    todo = [a for a in store.answers(run_id) if wanted(a)]
+    todo = [a for a in store.answers(run_id) if needs_analysis(a, scope)]
     log(f"Re-analysing {len(todo)} answer(s) of run {run_id} with {judge.cfg.id}"
         + (f", budget ${max_cost:.2f}" if max_cost else ""))
     sem = threading.BoundedSemaphore(max(2, cfg.run.per_provider_concurrency))

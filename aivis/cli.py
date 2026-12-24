@@ -60,6 +60,13 @@ def cmd_run(args) -> None:
         n, r = PRESETS[args.preset]
         args.limit = args.limit or n
         args.repeats = args.repeats or r
+    from .connections import usable
+    try:
+        cfg, skipped = usable(cfg)
+    except ValueError as e:
+        sys.exit(str(e))
+    for note in skipped:
+        print(note, file=sys.stderr)
     if args.dry_run:
         pl = plan(cfg, providers=args.providers, limit=args.limit, repeats=args.repeats)
         print(f"{pl['prompts']} prompts x {pl['repeats']} repeat(s) on {len(pl['engines'])} engine(s)\n")
@@ -642,10 +649,14 @@ def cmd_reanalyse(args) -> None:
         print(f"run {run_id}: {len(rows)} answers; missing labels: {len(miss)}; older analysis version: {len(old)}")
         print("  --scope missing re-analyses the first group, --scope old both, --scope all every answer.")
         return
+    from .connections import usable
     from .providers.base import ProviderError
     try:
+        cfg, notes = usable(cfg, engines_needed=False)
+        for note in notes:
+            print(note, file=sys.stderr)
         reanalyse(cfg, run_id, scope=args.scope, max_cost=args.max_cost)
-    except ProviderError as e:
+    except (ProviderError, ValueError) as e:
         sys.exit(str(e))
 
 

@@ -783,7 +783,8 @@ def test_mcp_config_edit_run_stop_discover_reanalyse(cfg, monkeypatch):
     # discovery and re-analysis
     d = json.loads(_call(s, "discover_competitors", {"run": started["run"], "min_answers": 1})[1])
     assert d["run"] == started["run"] and "candidates" in d
-    assert "max_cost" in _call(s, "reanalyse", {"run": started["run"]})[1]
+    assert "up to date" in _call(s, "reanalyse", {"run": started["run"], "max_cost": 1})[1]
+    assert "max_cost" in _call(s, "reanalyse", {"run": started["run"], "scope": "all"})[1]
     json.loads(_call(s, "reanalyse", {"run": started["run"], "max_cost": 1, "scope": "all"})[1])
     st = _wait(s)
     assert st["kind"] == "reanalysis" and st["status"] == "finished" and st["progress"] == "3/3"

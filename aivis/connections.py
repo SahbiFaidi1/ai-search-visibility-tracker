@@ -12,12 +12,13 @@ import subprocess
 import time
 import urllib.error
 import urllib.request
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, Optional
 
 import yaml
 
-from .config import DEFAULT_KEY_ENV, Config, config_from_dict
+from .config import DEFAULT_KEY_ENV, Config, ProviderConfig, config_from_dict
 from .secrets import get_secret, secret_source
 
 # type -> name, how it is paid for, the SDK it needs (module, extra), default engines, default analyst model
@@ -91,7 +92,7 @@ def all_status(fresh: bool = False) -> list[dict[str, Any]]:
 
 def test_login(type_name: str) -> dict[str, Any]:
     """One tiny live call on a subscription; the apps' own status can say "signed in" when the login was revoked."""
-    from .config import ProviderConfig, RunConfig
+    from .config import RunConfig
     from .providers import build_provider
     if not is_plan(type_name):
         raise ValueError("Only subscriptions need this test.")
@@ -180,13 +181,47 @@ def _load_models(type_name: str) -> list[dict[str, Any]]:
 
 
 # -- the choice --------------------------------------------------------------------------------------
+def usable(cfg: Config, engines_needed: bool = True) -> tuple[Config, list[str]]:
+    """The config limited to what works now, and a note for each thing left out. No connection is required: chosen
+    models that cannot be reached are skipped, and if the analyst cannot be reached another connection the user
+    chose reads the answers. An account the user did not choose is never used.
+    Re-analysing stored answers passes engines_needed=False: it only needs a working analyst."""
+    def ok(p: Any) -> bool:
+        return p.type not in CONNECTIONS or bool(p.api_key_value) or state[p.type]["ready"]
+    judge = cfg.provider(cfg.analysis.provider) if cfg.analysis.provider else None
+    used = [*cfg.enabled_providers, *([judge] if judge else [])]
+    state = {t: status(t, fresh=True) for t in dict.fromkeys(p.type for p in used) if t in CONNECTIONS}
+    notes = [f"{s['name']} is skipped: {s['reason']} {s['fix']}" for s in state.values() if not s["ready"]]
+    working = [p for p in cfg.enabled_providers if ok(p)]
+    if not engines_needed and judge and ok(judge):
+        return cfg, []
+    if not working:
+        have = [s["name"] for s in all_status() if s["ready"] and s["id"] not in state]
+        raise ValueError("None of the chosen models can be reached. " + (
+            f"You also have connected: {', '.join(have)}. Choose models from there (choose_models, or `aivis models`). Or: "
+            if have else "Connect any one account (`aivis connections` lists the options), or: ") + " ".join(notes))
+    providers = [p if not p.enabled or ok(p) or p is judge else replace(p, enabled=False) for p in cfg.providers]
+    analysis = cfg.analysis
+    if judge and not ok(judge) and analysis.enabled:
+        t = next((p.type for p in working if CONNECTIONS.get(p.type, {}).get("analyst")), None)
+        if t:
+            model = CONNECTIONS[t]["analyst"]
+            providers = [p for p in providers if p is not judge]
+            providers.append(ProviderConfig(id="analyst-fallback", type=t, model=model, web_search=False, enabled=False))
+            analysis = replace(analysis, provider="analyst-fallback")
+            notes.append(f"{CONNECTIONS[t]['name']} ({model}) reads the answers instead.")
+        else:
+            analysis = replace(analysis, enabled=False)
+            notes.append("No connected model can read the answers, so there are no recommendation or sentiment results.")
+    return replace(cfg, providers=providers, analysis=analysis), notes
+
+
 def default_choice(ready: list[str]) -> tuple[dict[str, list[str]], Optional[dict[str, str]]]:
-    """Engines and analyst for someone who has not chosen yet. OpenRouter alone covers the main assistants; without
-    it, every ready connection adds its default model."""
+    """Engines and analyst when there is nothing to choose between, or for the analyst alone."""
     if not ready:
         return {}, None
-    types = ["openrouter"] if "openrouter" in ready else [t for t in CONNECTIONS if t in ready]
-    judge = next((t for t in ("openrouter", *CONNECTIONS) if t in ready and CONNECTIONS[t]["analyst"]), None)
+    types = [t for t in CONNECTIONS if t in ready]
+    judge = next((t for t in CONNECTIONS if t in ready and CONNECTIONS[t]["analyst"]), None)
     return ({t: list(CONNECTIONS[t]["models"]) for t in types},
             {"connection": judge, "model": CONNECTIONS[judge]["analyst"]} if judge else None)
 
@@ -303,10 +338,16 @@ def starting_config(config_path: Path) -> str:
             return with_choice(text, **current_choice(config_from_dict(yaml.safe_load(config_path.read_text()))))
         engines, analyst = {}, None
     ready = [s["id"] for s in all_status() if s["ready"]]
+    if not engines and len(ready) > 1:             # which account to use, and pay with, is the user's decision
+        raise ValueError(f"Several accounts are connected: {', '.join(CONNECTIONS[t]['name'] for t in ready)}. Ask the user which "
+                         "models to use, then save it with choose_models or `aivis models`.")
     if not engines or not analyst:
         d_engines, d_analyst = default_choice(ready)
+        chosen = [t for t in engines if t in ready and CONNECTIONS[t]["analyst"]]
+        if chosen:                                 # stay with the accounts the user picked
+            d_analyst = {"connection": chosen[0], "model": CONNECTIONS[chosen[0]]["analyst"]}
         engines, analyst = engines or d_engines, analyst or d_analyst
     if not engines:
         raise ValueError("Nothing is connected yet. Sign in to Claude Code (claude auth login) or Codex (codex login), or "
-                         "store any one key in a terminal, e.g. aivis keys set OPENROUTER_API_KEY. `aivis connections` lists the options.")
+                         "store any one API key in a terminal (aivis keys set NAME). `aivis connections` lists the options.")
     return with_choice(text, engines, analyst)

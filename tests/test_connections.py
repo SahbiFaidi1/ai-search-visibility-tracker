@@ -161,9 +161,11 @@ def test_first_setup_uses_what_is_connected(monkeypatch, tmp_path):
     c = con.current_choice(config_from_dict(yaml.safe_load(con.starting_config(path))))
     assert c == {"engines": {"claude_code": ["sonnet"]}, "analyst": {"connection": "claude_code", "model": "sonnet"}}
     ready("claude_code", "codex")
+    with pytest.raises(ValueError, match="Ask the user which"):             # two accounts: the user decides
+        con.starting_config(path)
     con.save_choice(path, {"codex": ["gpt-6-luna"]})                        # chosen before there is a config
     c = con.current_choice(config_from_dict(yaml.safe_load(con.starting_config(path))))
-    assert c["engines"] == {"codex": ["gpt-6-luna"]} and c["analyst"]["connection"] == "claude_code"
+    assert c["engines"] == {"codex": ["gpt-6-luna"]} and c["analyst"]["connection"] == "codex"
 
 
 def tool(srv, name, **args):
@@ -245,3 +247,25 @@ def test_codex_model_list_is_loaded_once_and_searched(monkeypatch, apps):
     assert [m["id"] for m in con.list_models("codex")] == ["gpt-a", "gpt-b"]
     assert [m["id"] for m in con.list_models("codex", "B")] == ["gpt-b"] and len(apps.calls) == 1
     assert con.list_models("claude_code", "claude-opus-9")[0]["id"] == "claude-opus-9"
+
+
+def test_a_run_uses_what_works_and_only_what_was_chosen(monkeypatch, apps):
+    ready = {"codex"}
+    monkeypatch.setattr(con, "status", lambda t, fresh=False: {"id": t, "name": t, "ready": t in ready, "reason": "expired.", "fix": "fix it"})
+    judge = {"connection": "openrouter", "model": "a/b"}
+    cfg = config_from_dict(yaml.safe_load(con.with_choice(EXAMPLE, {"openrouter": ["x/y"], "codex": ["gpt-x"]}, judge)))
+    got, notes = con.usable(cfg)
+    assert [p.type for p in got.enabled_providers] == ["codex"]
+    assert got.provider(got.analysis.provider).type == "codex" and "openrouter is skipped" in notes[0]
+    only_or = config_from_dict(yaml.safe_load(con.with_choice(EXAMPLE, {"openrouter": ["x/y"]}, judge)))
+    with pytest.raises(ValueError, match="also have connected: codex"):     # offered, never used unasked
+        con.usable(only_or)
+    ready.clear()
+    ready.add("openrouter")
+    assert con.usable(only_or) == (only_or, [])
+
+
+def test_reanalysis_needs_an_analyst_not_the_engines(monkeypatch, apps):
+    monkeypatch.setattr(con, "status", lambda t, fresh=False: {"id": t, "name": t, "ready": t == "codex", "reason": "r", "fix": "f"})
+    cfg = config_from_dict(yaml.safe_load(con.with_choice(EXAMPLE, {"openrouter": ["x/y"]}, {"connection": "codex", "model": "gpt-x"})))
+    assert con.usable(cfg, engines_needed=False) == (cfg, [])

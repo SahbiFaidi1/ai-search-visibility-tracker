@@ -29,7 +29,7 @@ from typing import Any, Callable, Optional, TextIO
 
 from . import __version__
 from .config import DEFAULT_KEY_ENV, Config, ConfigError, ProviderConfig, config_from_dict, default_config_path, load_config
-from .connections import CONNECTIONS, is_plan
+from .connections import CONNECTIONS, is_plan, usable
 from .reporting import markdown_report, metrics_with_delta, summary_lines
 from .store import Store
 
@@ -59,6 +59,7 @@ INSTRUCTIONS = (
     "mention and recommend a brand versus its competitors, and what to do about it. "
     "Start with get_setup. The user can connect whatever they have: a Claude subscription (Claude Code), a ChatGPT "
     "subscription (Codex), or an API key for OpenRouter, OpenAI, Anthropic, Gemini, Perplexity or Mistral; one is enough. "
+    "No particular one is required: never tell the user to get another account when one works. "
     "Show them list_connections and list_models, let them pick (several models of one provider are fine), and save it with "
     "choose_models, or give them the page from open_model_page. setup_from_website, start_run and reanalyse need "
     "max_cost when an API key is used and max_plan_calls when a subscription is used: tell the user the numbers from "
@@ -105,6 +106,7 @@ class Server:
         self._cfg, self._store = cfg, store
         self.job: Optional[Job] = None
         self._page: Optional[str] = None
+        self._skipped: list[str] = []
         self.tools: dict[str, tuple[dict[str, Any], Callable[..., Any]]] = {}
         t = self._tool
         # setup
@@ -258,7 +260,7 @@ class Server:
 
     def choose_models(self, engines: dict[str, list[str]], analyst: Optional[dict[str, str]] = None) -> Any:
         from .connections import all_status, save_choice
-        ready = {s["id"]: s for s in all_status()}
+        ready = {s["id"]: s for s in all_status(fresh=True)}
         res = save_choice(self.config_path, engines, analyst)
         self._forget()
         used = [*engines, *([analyst["connection"]] if analyst else [])]
@@ -414,6 +416,7 @@ class Server:
                                               options=dict(base.options) if base else {}))
             others = [replace(p, enabled=False) for p in cfg.providers]   # kept so the analyst stays available
             cfg = replace(cfg, providers=engines + others)
+        cfg, self._skipped = usable(cfg)
         return cfg, limit, repeats
 
     def estimate(self, preset: Optional[str] = None, limit: Optional[int] = None, repeats: Optional[int] = None,
@@ -423,7 +426,7 @@ class Server:
         pl = plan(cfg, limit=limit, repeats=repeats)
         est = pl.get("estimate") or {}
         return {"prompts": pl["prompts"], "repeats": pl["repeats"], "engines": [e["model"] for e in pl["engines"]],
-                "engine_calls": pl["calls"], "analyst_calls": pl["analyst_calls"],
+                "engine_calls": pl["calls"], "analyst_calls": pl["analyst_calls"], "not_used": self._skipped,
                 "plan_calls": pl["plan_calls"], "paid_calls": pl["paid_calls"],
                 "missing_key": [e["key_env"] for e in pl["engines"] if not e["key_set"]],
                 "estimated_cost_usd": est.get("total"), "per_engine": est.get("engines"),
@@ -477,7 +480,7 @@ class Server:
                          on_start=lambda rid: (setattr(job, "run_id", rid), job.ready.set()))
         job = self._start("run", work)
         job.ready.wait(30)                       # the run id exists within a moment, unless setup fails
-        return {"started": job.status in ("running", "finished"), "run": job.run_id, "engine_calls": pl["calls"],
+        return {"started": job.status in ("running", "finished"), "run": job.run_id, "engine_calls": pl["calls"], "not_used": self._skipped,
                 "estimated_cost_usd": est, "max_cost": budget, "error": job.error,
                 "next_step": "Check progress with run_status every minute or two; a standard run takes 10-30 minutes."}
 
@@ -524,13 +527,18 @@ class Server:
 
     def reanalyse(self, max_cost: Any = None, run: Optional[str] = None, scope: str = "missing",
                   max_plan_calls: Any = None) -> Any:
-        from .runner import reanalyse
+        from .runner import needs_analysis, reanalyse
         rid = run or self.store.latest_run_id()
         if not rid or not self.store.get_run(rid):
             raise ValueError("No such run.")
         cfg, store = self.cfg, self.store
+        cfg, notes = usable(cfg, engines_needed=False)
         judge = cfg.provider(cfg.analysis.provider or "")
-        n = len(store.answers(rid))
+        from . import discover
+        discover.rescan(store, rid, cfg)          # free; finds mentions of brands added since the run
+        n = sum(needs_analysis(a, scope) for a in store.answers(rid))
+        if not n:
+            return {"started": False, "run": rid, "scope": scope, "note": "Nothing to re-analyse: every answer is up to date."}
         budget = self._agree(max_cost, max_plan_calls, *((0, n) if judge and is_plan(judge.type) else (n, 0)))
 
         def work(job: Job) -> None:
@@ -538,7 +546,7 @@ class Server:
             res = reanalyse(cfg, rid, scope=scope, max_cost=budget, log=job.log, store=store)
             job.done, job.total = res["done"], res["selected"]
         self._start("reanalysis", work)
-        return {"started": True, "run": rid, "scope": scope, "max_cost": budget,
+        return {"started": True, "run": rid, "scope": scope, "answers": n, "max_cost": budget, "not_used": notes,
                 "next_step": "Follow with run_status; about $0.01 and a second or two per answer."}
 
     # -- results ---------------------------------------------------------------------------------
